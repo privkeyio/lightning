@@ -1967,7 +1967,7 @@ def test_splice_reserve_retransmit(node_factory, bitcoind, restart):
     bitcoind.generate_block(6, wait_for_mempool=1)
     l1.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
     l2.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
-    assert _earlier_reserves(l1) == {'pl': 10000, 'pr': 10000, 'el': None, 'er': None}
+    wait_for(lambda: _earlier_reserves(l1) == {'pl': 10000, 'pr': 10000, 'el': None, 'er': None})
 
     # Leave l2 with 13,000 sat: above the old reserve, below the new one.
     payment_hash = _sendpay_direct(l2, l1, 17000000, 'gap')
