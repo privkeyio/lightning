@@ -1303,6 +1303,10 @@ static void handle_peer_splice_locked(struct channel *channel, const u8 *msg)
 	prev_funding_sats = channel->funding_sats;
 	prev_funding_out = channel->funding;
 
+	/* The splice keeps the funding script, so the old watch would match
+	 * the old funding tx again on a rescan or reorg.  Its lookup keys
+	 * change below. */
+	channel_unwatch_funding(channel->peer->ld, channel);
 	update_channel_from_inflight(channel->peer->ld, channel, inflight, true);
 
 	channel->our_msat.millisatoshis += splice_amnt * 1000; /* Raw: splicing */
