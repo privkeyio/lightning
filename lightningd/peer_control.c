@@ -2676,6 +2676,19 @@ static void channel_funding_found(struct lightningd *ld,
 				  const struct txlocator *loc,
 				  struct channel *channel)
 {
+	struct bitcoin_txid txid;
+
+	/* A splice keeps the funding script, so a rescan can replay the
+	 * earlier funding tx under the watch set before the splice locked:
+	 * that output is no longer this channel's funding. */
+	bitcoin_txid(tx, &txid);
+	if (!bitcoin_txid_eq(&txid, &channel->funding.txid)
+	    || outnum != channel->funding.n) {
+		log_debug(channel->log, "Ignoring earlier funding output %s:%u",
+			  fmt_bitcoin_txid(tmpctx, &txid), outnum);
+		return;
+	}
+
 	/* A miner can pay a block reward straight into the funding script,
 	 * which makes the coinbase the funding transaction.  Nothing spending
 	 * a coinbase output relays until it is far deeper than any depth we
