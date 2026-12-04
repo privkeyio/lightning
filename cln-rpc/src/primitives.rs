@@ -61,21 +61,27 @@ pub enum HtlcState {
     SENT_REMOVE_ACK_REVOCATION = 19,
 }
 
-#[derive(Copy, Clone, Serialize, Deserialize, Debug)]
+/// A channel type name as lightningd reports it. Names this crate does not
+/// know are kept as `Unknown`, so a newer lightningd does not break parsing.
+/// `Unknown` displays and serializes as the name lightningd sent.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[allow(non_camel_case_types)]
+#[non_exhaustive]
 pub enum ChannelTypeName {
     #[serde(rename = "static_remotekey/even")]
-    STATIC_REMOTEKEY_EVEN = 0,
+    STATIC_REMOTEKEY_EVEN,
     #[serde(rename = "anchor_outputs/even")]
-    ANCHOR_OUTPUTS_EVEN = 1,
+    ANCHOR_OUTPUTS_EVEN,
     #[serde(rename = "anchors_zero_fee_htlc_tx/even")]
-    ANCHORS_ZERO_FEE_HTLC_TX_EVEN = 2,
+    ANCHORS_ZERO_FEE_HTLC_TX_EVEN,
     #[serde(rename = "scid_alias/even")]
-    SCID_ALIAS_EVEN = 3,
+    SCID_ALIAS_EVEN,
     #[serde(rename = "zeroconf/even")]
-    ZEROCONF_EVEN = 4,
+    ZEROCONF_EVEN,
     #[serde(rename = "anchors/even")]
-    ANCHORS_EVEN = 5,
+    ANCHORS_EVEN,
+    #[serde(untagged)]
+    Unknown(String),
 }
 
 #[derive(Copy, Clone, Serialize, Deserialize, Debug)]
@@ -674,16 +680,17 @@ impl Display for ChannelState {
     }
 }
 
-impl From<i32> for ChannelTypeName {
-    fn from(value: i32) -> Self {
+impl TryFrom<i32> for ChannelTypeName {
+    type Error = anyhow::Error;
+    fn try_from(value: i32) -> Result<Self, Self::Error> {
         match value {
-            0 => ChannelTypeName::STATIC_REMOTEKEY_EVEN,
-            1 => ChannelTypeName::ANCHOR_OUTPUTS_EVEN,
-            2 => ChannelTypeName::ANCHORS_ZERO_FEE_HTLC_TX_EVEN,
-            3 => ChannelTypeName::SCID_ALIAS_EVEN,
-            4 => ChannelTypeName::ZEROCONF_EVEN,
-            5 => ChannelTypeName::ANCHORS_EVEN,
-            o => panic!("Unmapped ChannelTypeName {}", o),
+            0 => Ok(ChannelTypeName::STATIC_REMOTEKEY_EVEN),
+            1 => Ok(ChannelTypeName::ANCHOR_OUTPUTS_EVEN),
+            2 => Ok(ChannelTypeName::ANCHORS_ZERO_FEE_HTLC_TX_EVEN),
+            3 => Ok(ChannelTypeName::SCID_ALIAS_EVEN),
+            4 => Ok(ChannelTypeName::ZEROCONF_EVEN),
+            5 => Ok(ChannelTypeName::ANCHORS_EVEN),
+            o => Err(anyhow::anyhow!("Unmapped ChannelTypeName {}", o)),
         }
     }
 }
@@ -697,6 +704,7 @@ impl From<ChannelTypeName> for i32 {
             ChannelTypeName::SCID_ALIAS_EVEN => 3,
             ChannelTypeName::ZEROCONF_EVEN => 4,
             ChannelTypeName::ANCHORS_EVEN => 5,
+            ChannelTypeName::Unknown(_) => 6,
         }
     }
 }
@@ -712,6 +720,7 @@ impl Display for ChannelTypeName {
             ChannelTypeName::SCID_ALIAS_EVEN => write!(f, "SCID_ALIAS_EVEN"),
             ChannelTypeName::ZEROCONF_EVEN => write!(f, "ZEROCONF_EVEN"),
             ChannelTypeName::ANCHORS_EVEN => write!(f, "ANCHORS_EVEN"),
+            ChannelTypeName::Unknown(name) => write!(f, "{}", name),
         }
     }
 }
@@ -901,6 +910,32 @@ mod test {
     use crate::model::responses::FundchannelResponse;
 
     use super::*;
+
+    #[test]
+    fn test_channel_type_name_unknown() {
+        let json = serde_json::json!({
+            "bits": [12, 22, 99],
+            "names": ["static_remotekey/even", "anchors/even", "unknown_98/even"]
+        });
+        let t: crate::model::responses::ListpeerchannelsChannelsChannelType =
+            serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(
+            t.names,
+            vec![
+                ChannelTypeName::STATIC_REMOTEKEY_EVEN,
+                ChannelTypeName::ANCHORS_EVEN,
+                ChannelTypeName::Unknown("unknown_98/even".to_string()),
+            ]
+        );
+        assert_eq!(serde_json::to_value(&t).unwrap(), json);
+        assert_eq!(t.names[2].to_string(), "unknown_98/even");
+        assert_eq!(i32::from(t.names[2].clone()), 6);
+        assert!(ChannelTypeName::try_from(6).is_err());
+        assert_eq!(
+            ChannelTypeName::try_from(5).unwrap(),
+            ChannelTypeName::ANCHORS_EVEN
+        );
+    }
 
     #[test]
     fn test_short_channel_id_from_str() {
