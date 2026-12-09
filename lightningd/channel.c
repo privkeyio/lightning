@@ -229,6 +229,7 @@ new_inflight(struct channel *channel,
 	inflight->locked_scid = NULL;
 	inflight->i_sent_sigs = i_sent_sigs;
 	inflight->splice_locked_memonly = false;
+	inflight->remote_max_htlc_inflight = AMOUNT_MSAT(0);
 
 	list_add_tail(&channel->inflights, &inflight->list);
 	tal_add_destructor(inflight, destroy_inflight);
@@ -437,6 +438,12 @@ struct channel *new_unsaved_channel(struct peer *peer,
 	channel->pre_splice_reserves = NULL;
 	channel->earlier_reserves = NULL;
 	channel->earlier_reserves_floor = false;
+	channel->inflight_cap_pending = NULL;
+	channel->inflight_cap_opening = NULL;
+	channel->inflight_cap_send = NULL;
+	channel->inflight_cap_peer_bit = false;
+	channel->inflight_cap_htlcmax = NULL;
+	channel->htlcmax_user = NULL;
 	/* Nothing happened yet */
 	memset(&channel->stats, 0, sizeof(channel->stats));
 	channel->state_changes = tal_arr(channel, struct channel_state_change *, 0);
@@ -612,6 +619,14 @@ struct channel *new_channel(struct peer *peer, u64 dbid,
 	memset(&channel->billboard, 0, sizeof(channel->billboard));
 	channel->billboard.transient = tal_strdup(channel, transient_billboard);
 	channel->channel_info = *channel_info;
+	/* The wallet sets the stored ones after.  Before
+	 * htlc_max_possible_send() below, which will read them. */
+	channel->inflight_cap_pending = NULL;
+	channel->inflight_cap_opening = NULL;
+	channel->inflight_cap_send = NULL;
+	channel->inflight_cap_peer_bit = false;
+	channel->inflight_cap_htlcmax = NULL;
+	channel->htlcmax_user = NULL;
 
 	if (!log) {
 		channel->log = new_logger(channel,

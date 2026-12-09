@@ -1150,6 +1150,26 @@ static const struct db_migration dbmigrations[] = {
      SQL("ALTER TABLE channels DROP COLUMN earlier_reserve_local"), NULL},
     {SQL("ALTER TABLE channels ADD earlier_reserve_remote BIGINT DEFAULT NULL;"), NULL,
      SQL("ALTER TABLE channels DROP COLUMN earlier_reserve_remote"), NULL},
+    /* lightning-blake2b/bolts#20: the max_htlc_value_in_flight the peer
+     * set for each splice attempt, and for the channel the one from a
+     * locked splice still to apply, the opening's once a splice raised it,
+     * the sending cap and whether the peer set option_splice_inflight_cap
+     * at the last channel_reestablish, the htlc_maximum_msat last set to
+     * follow the sending cap and the one setchannel set.  NULL for none. */
+    {SQL("ALTER TABLE channel_funding_inflights ADD remote_max_htlc_inflight BIGINT DEFAULT NULL;"), NULL,
+     SQL("ALTER TABLE channel_funding_inflights DROP COLUMN remote_max_htlc_inflight"), NULL},
+    {SQL("ALTER TABLE channels ADD inflight_cap_pending BIGINT DEFAULT NULL;"), NULL,
+     SQL("ALTER TABLE channels DROP COLUMN inflight_cap_pending"), NULL},
+    {SQL("ALTER TABLE channels ADD inflight_cap_opening BIGINT DEFAULT NULL;"), NULL,
+     SQL("ALTER TABLE channels DROP COLUMN inflight_cap_opening"), NULL},
+    {SQL("ALTER TABLE channels ADD inflight_cap_send BIGINT DEFAULT NULL;"), NULL,
+     SQL("ALTER TABLE channels DROP COLUMN inflight_cap_send"), NULL},
+    {SQL("ALTER TABLE channels ADD inflight_cap_peer_bit INTEGER DEFAULT 0;"), NULL,
+     SQL("ALTER TABLE channels DROP COLUMN inflight_cap_peer_bit"), NULL},
+    {SQL("ALTER TABLE channels ADD inflight_cap_htlcmax BIGINT DEFAULT NULL;"), NULL,
+     SQL("ALTER TABLE channels DROP COLUMN inflight_cap_htlcmax"), NULL},
+    {SQL("ALTER TABLE channels ADD htlcmax_user BIGINT DEFAULT NULL;"), NULL,
+     SQL("ALTER TABLE channels DROP COLUMN htlcmax_user"), NULL},
 };
 
 const struct db_migration *get_db_migrations(size_t *num)

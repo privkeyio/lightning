@@ -94,6 +94,10 @@ struct channel_inflight {
 	/* Have I sent my peer my sigs? */
 	bool i_sent_sigs;
 
+	/* The max_htlc_value_in_flight the peer set for this splice attempt
+	 * (lightning-blake2b/bolts#20), or 0 if it set none. */
+	struct amount_msat remote_max_htlc_inflight;
+
 	/* Note: This field is not stored in the database.
 	 *
 	 * After splice_locked, we need a way to stop the chain watchers from
@@ -369,6 +373,26 @@ struct channel {
 	 * later: our updates keep the earlier reserves too, and the leniency
 	 * does not end.  Memory only, as a restart reconnects. */
 	bool earlier_reserves_floor;
+
+	/* lightning-blake2b/bolts#20.  The max_htlc_value_in_flight the peer
+	 * set for a splice that locked, to apply to their_config at the next
+	 * channel_reestablish exchange (NULL: none). */
+	struct amount_msat *inflight_cap_pending;
+	/* The peer's max_htlc_value_in_flight at channel opening, once a
+	 * splice raised their_config's (NULL: their_config's still is). */
+	struct amount_msat *inflight_cap_opening;
+	/* Our sending cap, the total our offered HTLCs are kept within,
+	 * taken at the last channel_reestablish exchange (NULL: none taken
+	 * yet, so the peer's opening cap). */
+	struct amount_msat *inflight_cap_send;
+	/* Did the peer set option_splice_inflight_cap at that exchange? */
+	bool inflight_cap_peer_bit;
+	/* The htlc_maximum_msat we last set to follow the sending cap
+	 * (NULL: none). */
+	struct amount_msat *inflight_cap_htlcmax;
+	/* The htlc_maximum_msat the operator set with setchannel (NULL:
+	 * never set): the sending cap bounds it, but doesn't replace it. */
+	struct amount_msat *htlcmax_user;
 
 	/* Last time we had a stable connection, if any (0 = none) */
 	u64 last_stable_connection;

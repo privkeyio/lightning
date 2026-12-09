@@ -1246,6 +1246,8 @@ static bool channel_inflightseq(struct channel_inflight *i1,
 		CHECK(memeq(i1->locked_scid, sizeof(*i1->locked_scid),
 			    i2->locked_scid, sizeof(*i2->locked_scid)));
 	CHECK(i1->splice_locked_memonly == i2->splice_locked_memonly);
+	CHECK(amount_msat_eq(i1->remote_max_htlc_inflight,
+			     i2->remote_max_htlc_inflight));
 
 	return true;
 }
@@ -1320,6 +1322,12 @@ static bool channelseq(struct channel *c1, struct channel *c2)
 
 	CHECK(tal_arr_eq(c1->pre_splice_reserves, c2->pre_splice_reserves));
 	CHECK(tal_arr_eq(c1->earlier_reserves, c2->earlier_reserves));
+	CHECK(tal_arr_eq(c1->inflight_cap_pending, c2->inflight_cap_pending));
+	CHECK(tal_arr_eq(c1->inflight_cap_opening, c2->inflight_cap_opening));
+	CHECK(tal_arr_eq(c1->inflight_cap_send, c2->inflight_cap_send));
+	CHECK(c1->inflight_cap_peer_bit == c2->inflight_cap_peer_bit);
+	CHECK(tal_arr_eq(c1->inflight_cap_htlcmax, c2->inflight_cap_htlcmax));
+	CHECK(tal_arr_eq(c1->htlcmax_user, c2->htlcmax_user));
 
 	CHECK(height_states_valid(c1->blockheight_states, c1->opener));
 	CHECK(height_states_valid(c2->blockheight_states, c2->opener));
@@ -1501,6 +1509,17 @@ static bool test_channel_crud(struct lightningd *ld, const tal_t *ctx, bool bip8
 	c1.earlier_reserves = tal_arr(w, struct amount_sat, NUM_SIDES);
 	c1.earlier_reserves[LOCAL] = AMOUNT_SAT(12000);
 	c1.earlier_reserves[REMOTE] = AMOUNT_SAT(13000);
+	c1.inflight_cap_pending = tal(w, struct amount_msat);
+	*c1.inflight_cap_pending = AMOUNT_MSAT(1980000000);
+	c1.inflight_cap_opening = tal(w, struct amount_msat);
+	*c1.inflight_cap_opening = AMOUNT_MSAT(990000000);
+	c1.inflight_cap_send = tal(w, struct amount_msat);
+	*c1.inflight_cap_send = AMOUNT_MSAT(1485000000);
+	c1.inflight_cap_peer_bit = true;
+	c1.inflight_cap_htlcmax = tal(w, struct amount_msat);
+	*c1.inflight_cap_htlcmax = AMOUNT_MSAT(1470000000);
+	c1.htlcmax_user = tal(w, struct amount_msat);
+	*c1.htlcmax_user = AMOUNT_MSAT(1400000000);
 	wallet_channel_save(w, &c1);
 	CHECK_MSG(!wallet_err, tal_fmt(w, "Insert into DB: %s", wallet_err));
 	CHECK_MSG(c2 = wallet_channel_load(w, c1.dbid), tal_fmt(w, "Load from DB"));
@@ -1770,6 +1789,7 @@ static bool test_channel_inflight_crud(struct lightningd *ld, const tal_t *ctx, 
 				false,
 				false);
 	inflight->splice_locked_memonly = true;
+	inflight->remote_max_htlc_inflight = AMOUNT_MSAT(1980000000);
 	inflight->locked_scid = tal(inflight, struct short_channel_id);
 	memset(inflight->locked_scid, 7, sizeof(struct short_channel_id));
 

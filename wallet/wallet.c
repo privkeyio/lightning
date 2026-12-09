@@ -1532,8 +1532,9 @@ void wallet_inflight_add(struct wallet *w, struct channel_inflight *inflight)
 				 ", remote_funding"
 				 ", locked_scid"
 				 ", i_sent_sigs"
+				 ", remote_max_htlc_inflight"
 				 ") VALUES ("
-				 "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"));
+				 "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"));
 
 	db_bind_u64(stmt, inflight->channel->dbid);
 	db_bind_txid(stmt, &inflight->funding->outpoint.txid);
@@ -1581,6 +1582,10 @@ void wallet_inflight_add(struct wallet *w, struct channel_inflight *inflight)
 	else
 		db_bind_null(stmt);
 	db_bind_int(stmt, inflight->i_sent_sigs);
+	if (!amount_msat_is_zero(inflight->remote_max_htlc_inflight))
+		db_bind_amount_msat(stmt, inflight->remote_max_htlc_inflight);
+	else
+		db_bind_null(stmt);
 
 	db_exec_prepared_v2(stmt);
 	assert(!stmt->error);
@@ -1750,6 +1755,9 @@ wallet_stmt2inflight(struct wallet *w, struct db_stmt *stmt,
 				i_sent_sigs);
 
 	inflight->locked_scid = db_col_optional_scid(inflight, stmt, "locked_scid");
+	if (!db_col_is_null(stmt, "remote_max_htlc_inflight"))
+		inflight->remote_max_htlc_inflight
+			= db_col_amount_msat(stmt, "remote_max_htlc_inflight");
 
 	/* last_tx is null for not yet committed
 	 * channels + static channel backup recoveries */
@@ -1804,6 +1812,7 @@ static bool wallet_channel_load_inflights(struct wallet *w,
 					", remote_funding"
 					", locked_scid"
 					", i_sent_sigs"
+					", remote_max_htlc_inflight"
 					" FROM channel_funding_inflights"
 					" WHERE channel_id = ?"
 					" ORDER BY funding_feerate"));
@@ -1904,6 +1913,29 @@ static struct amount_sat *db_col_reserves(const tal_t *ctx,
 	reserves[LOCAL] = db_col_amount_sat(stmt, local);
 	reserves[REMOTE] = db_col_amount_sat(stmt, remote);
 	return reserves;
+}
+
+/* An optional msat column: NULL or a value. */
+static struct amount_msat *db_col_optional_msat(const tal_t *ctx,
+						struct db_stmt *stmt,
+						const char *colname)
+{
+	struct amount_msat *msat;
+
+	if (db_col_is_null(stmt, colname))
+		return NULL;
+	msat = tal(ctx, struct amount_msat);
+	*msat = db_col_amount_msat(stmt, colname);
+	return msat;
+}
+
+static void db_bind_optional_msat(struct db_stmt *stmt,
+				  const struct amount_msat *msat)
+{
+	if (msat)
+		db_bind_amount_msat(stmt, *msat);
+	else
+		db_bind_null(stmt);
 }
 
 static void db_bind_reserves(struct db_stmt *stmt,
@@ -2242,6 +2274,18 @@ static struct channel *wallet_stmt2channel(struct wallet *w, struct db_stmt *stm
 	chan->earlier_reserves
 		= db_col_reserves(chan, stmt, "earlier_reserve_local",
 				  "earlier_reserve_remote");
+	chan->inflight_cap_pending
+		= db_col_optional_msat(chan, stmt, "inflight_cap_pending");
+	chan->inflight_cap_opening
+		= db_col_optional_msat(chan, stmt, "inflight_cap_opening");
+	chan->inflight_cap_send
+		= db_col_optional_msat(chan, stmt, "inflight_cap_send");
+	chan->inflight_cap_peer_bit
+		= db_col_int(stmt, "inflight_cap_peer_bit") != 0;
+	chan->inflight_cap_htlcmax
+		= db_col_optional_msat(chan, stmt, "inflight_cap_htlcmax");
+	chan->htlcmax_user
+		= db_col_optional_msat(chan, stmt, "htlcmax_user");
 
 	if (!wallet_channel_load_inflights(w, chan)) {
 		tal_free(chan);
@@ -2509,6 +2553,12 @@ static bool wallet_channels_load_active(struct wallet *w)
 					", pre_splice_reserve_remote"
 					", earlier_reserve_local"
 					", earlier_reserve_remote"
+					", inflight_cap_pending"
+					", inflight_cap_opening"
+					", inflight_cap_send"
+					", inflight_cap_peer_bit"
+					", inflight_cap_htlcmax"
+					", htlcmax_user"
 					" FROM channels"
                                         " WHERE state != ?;")); //? 0
 	db_bind_int(stmt, CLOSED);
@@ -2792,7 +2842,13 @@ void wallet_channel_save(struct wallet *w, struct channel *chan)
 					"  pre_splice_reserve_local=?,"
 					"  pre_splice_reserve_remote=?,"
 					"  earlier_reserve_local=?,"
-					"  earlier_reserve_remote=?"
+					"  earlier_reserve_remote=?,"
+					"  inflight_cap_pending=?,"
+					"  inflight_cap_opening=?,"
+					"  inflight_cap_send=?,"
+					"  inflight_cap_peer_bit=?,"
+					"  inflight_cap_htlcmax=?,"
+					"  htlcmax_user=?"
 					" WHERE id=?"));
 	db_bind_u64(stmt, chan->their_shachain.id);
 	if (chan->scid)
@@ -2897,6 +2953,12 @@ void wallet_channel_save(struct wallet *w, struct channel *chan)
 	db_bind_int(stmt, chan->withheld);
 	db_bind_reserves(stmt, chan->pre_splice_reserves);
 	db_bind_reserves(stmt, chan->earlier_reserves);
+	db_bind_optional_msat(stmt, chan->inflight_cap_pending);
+	db_bind_optional_msat(stmt, chan->inflight_cap_opening);
+	db_bind_optional_msat(stmt, chan->inflight_cap_send);
+	db_bind_int(stmt, chan->inflight_cap_peer_bit);
+	db_bind_optional_msat(stmt, chan->inflight_cap_htlcmax);
+	db_bind_optional_msat(stmt, chan->htlcmax_user);
 	db_bind_u64(stmt, chan->dbid);
 	db_exec_prepared_v2(take(stmt));
 
