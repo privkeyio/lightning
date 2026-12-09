@@ -4703,6 +4703,7 @@ static void splice_accepter(struct peer *peer, const u8 *inmsg)
 	enum peer_wire type;
 	struct tlv_tx_init_rbf_tlvs *init_rbf_tlvs;
 	struct tlv_tx_ack_rbf_tlvs *ack_rbf_tlvs;
+	struct tlv_splice_tlvs *splice_tlvs;
 
 	if (peer->splicing)
 		peer_failed_warn(peer->pps, &peer->channel_id, "You can't start"
@@ -4729,12 +4730,13 @@ static void splice_accepter(struct peer *peer, const u8 *inmsg)
 	type = fromwire_peektype(inmsg);
 
 	if (type == WIRE_SPLICE) {
-		if (!fromwire_splice(inmsg,
+		if (!fromwire_splice(tmpctx, inmsg,
 				     &channel_id,
 				     &peer->splicing->opener_relative,
 				     &funding_feerate_perkw,
 				     &locktime,
-				     &peer->splicing->remote_funding_pubkey))
+				     &peer->splicing->remote_funding_pubkey,
+				     &splice_tlvs))
 			peer_failed_warn(peer->pps, &peer->channel_id,
 					 "Bad wire_splice %s",
 					 tal_hex(tmpctx, inmsg));
@@ -4839,7 +4841,8 @@ static void splice_accepter(struct peer *peer, const u8 *inmsg)
 		msg = towire_splice_ack(NULL,
 					&peer->channel_id,
 					peer->splicing->accepter_relative,
-					&peer->channel->funding_pubkey[LOCAL]);
+					&peer->channel->funding_pubkey[LOCAL],
+					tlv_splice_ack_tlvs_new(tmpctx));
 	} else if (type == WIRE_TX_INIT_RBF) {
 		ack_rbf_tlvs = tlv_tx_ack_rbf_tlvs_new(tmpctx);
 		ack_rbf_tlvs->funding_output_contribution = tal(ack_rbf_tlvs, s64);
@@ -4973,6 +4976,7 @@ static void splice_initiator(struct peer *peer, const u8 *inmsg)
 	u8 *scriptPubkey;
 	enum peer_wire type;
 	struct tlv_tx_ack_rbf_tlvs *ack_rbf_tlvs;
+	struct tlv_splice_ack_tlvs *splice_ack_tlvs;
 	struct amount_sat new_amount;
 	char *error;
 
@@ -4985,10 +4989,11 @@ static void splice_initiator(struct peer *peer, const u8 *inmsg)
 	type = fromwire_peektype(inmsg);
 
 	if (type == WIRE_SPLICE_ACK) {
-		if (!fromwire_splice_ack(inmsg,
+		if (!fromwire_splice_ack(tmpctx, inmsg,
 					 &channel_id,
 					 &peer->splicing->accepter_relative,
-					 &peer->splicing->remote_funding_pubkey))
+					 &peer->splicing->remote_funding_pubkey,
+					 &splice_ack_tlvs))
 			peer_failed_warn(peer->pps, &peer->channel_id,
 					 "Bad wire_splice_ack %s",
 					 tal_hex(tmpctx, inmsg));
@@ -5518,7 +5523,8 @@ static void handle_splice_stfu_success(struct peer *peer)
 				    peer->splicing->opener_relative,
 				    peer->splicing->feerate_per_kw,
 				    peer->splicing->current_psbt->fallback_locktime,
-				    &peer->channel->funding_pubkey[LOCAL]);
+				    &peer->channel->funding_pubkey[LOCAL],
+				    tlv_splice_tlvs_new(tmpctx));
 	}
 	else { /* RBF attempt */
 		init_rbf_tlvs = tlv_tx_init_rbf_tlvs_new(tmpctx);
