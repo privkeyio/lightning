@@ -4023,6 +4023,21 @@ static void set_channel_config(struct command *cmd, struct channel *channel,
 			channel->htlc_maximum_msat = actual_max;
 		} else
 			channel->htlc_maximum_msat = *htlc_max;
+		/* Where the sending cap moves htlc_maximum_msat
+		 * (lightning-blake2b/bolts#20), it keeps to this value, as
+		 * far as the cap allows.  At or above the most the channel
+		 * can send, it follows that instead, as by default. */
+		tal_free(channel->htlcmax_user);
+		tal_free(channel->inflight_cap_htlcmax);
+		channel->htlcmax_user = NULL;
+		channel->inflight_cap_htlcmax = NULL;
+		if (amount_msat_greater_eq(*htlc_max, actual_max))
+			channel->inflight_cap_htlcmax
+				= tal_dup(channel, struct amount_msat,
+					  &channel->htlc_maximum_msat);
+		else
+			channel->htlcmax_user
+				= tal_dup(channel, struct amount_msat, htlc_max);
 	}
 	if (ignore_fee_limits)
 		channel->ignore_fee_limits = *ignore_fee_limits;
