@@ -192,6 +192,11 @@ struct peer {
 	/* Contribute this many sats in every splice_ack, without funding it */
 	u64 dev_splice_ack_contribution;
 
+	/* The peer's max_htlc_value_in_flight at channel opening: our sending
+	 * cap if we substitute its my_current_funding_locked
+	 * (lightning-blake2b/bolts#20). */
+	struct amount_msat inflight_cap_opening;
+
 	/* Signing second, send a warning instead of tx_signatures */
 	bool dev_splice_warn_instead_of_sigs;
 
@@ -1925,6 +1930,34 @@ static struct inflight *last_inflight(const struct peer *peer)
 		return peer->splice_state->inflights[count - 1];
 
 	return NULL;
+}
+
+/* lightning-blake2b/bolts#20: the max_htlc_value_in_flight our peer set for
+ * this attempt (0 for none).  An RBF attempt without it keeps the one from
+ * the last earlier attempt both of us sent tx_signatures for, or from
+ * splice_init / splice_ack if none got that far.
+ *
+ * This relies on inflights[] being in attempt order: channeld appends each
+ * attempt as it is negotiated, and lightningd loads them ORDER BY
+ * funding_feerate (wallet_channel_load_inflights()), which is the same
+ * order since each RBF attempt must raise the feerate.  The attempt being
+ * negotiated isn't in it yet, so inflights[0] is the splice_init one. */
+static struct amount_msat splice_remote_inflight_cap(const struct peer *peer,
+						     const struct amount_msat *tlv)
+{
+	struct inflight **inflights = peer->splice_state->inflights;
+
+	if (tlv)
+		return *tlv;
+
+	for (size_t i = tal_count(inflights); i > 0; i--) {
+		if (inflights[i - 1]->remote_tx_sigs
+		    && inflights[i - 1]->i_sent_sigs)
+			return inflights[i - 1]->remote_max_htlc_inflight;
+	}
+	if (tal_count(inflights))
+		return inflights[0]->remote_max_htlc_inflight;
+	return AMOUNT_MSAT(0);
 }
 
 static size_t last_inflight_index(const struct peer *peer)
@@ -4767,7 +4800,14 @@ static void splice_accepter(struct peer *peer, const u8 *inmsg)
 					 "Can't tx_init_rbf because we have no"
 					 " pending splice");
 		peer->splicing->remote_funding_pubkey = last_inflight(peer)->remote_funding;
+		peer->splicing->remote_max_htlc_inflight
+			= splice_remote_inflight_cap(peer,
+				init_rbf_tlvs->max_htlc_value_in_flight);
 	}
+	if (type == WIRE_SPLICE)
+		peer->splicing->remote_max_htlc_inflight
+			= splice_remote_inflight_cap(peer,
+				splice_tlvs->max_htlc_value_in_flight);
 
 	if (!is_stfu_active(peer))
 		peer_failed_warn(peer->pps, &peer->channel_id,
@@ -4928,7 +4968,8 @@ static void splice_accepter(struct peer *peer, const u8 *inmsg)
 					   ictx->current_psbt,
 					   false,
 					   peer->splicing->force_sign_first,
-					   false);
+					   false,
+					   peer->splicing->remote_max_htlc_inflight);
 
 	master_wait_sync_reply(tmpctx, peer, take(msg),
 			       WIRE_CHANNELD_GOT_INFLIGHT);
@@ -4951,6 +4992,8 @@ static void splice_accepter(struct peer *peer, const u8 *inmsg)
 	new_inflight->i_sent_sigs = false;
 	new_inflight->remote_tx_sigs = false;
 	new_inflight->feerate = funding_feerate_perkw;
+	new_inflight->remote_max_htlc_inflight
+		= peer->splicing->remote_max_htlc_inflight;
 
 	update_hsmd_with_splice(peer, new_inflight);
 
@@ -4997,6 +5040,9 @@ static void splice_initiator(struct peer *peer, const u8 *inmsg)
 			peer_failed_warn(peer->pps, &peer->channel_id,
 					 "Bad wire_splice_ack %s",
 					 tal_hex(tmpctx, inmsg));
+		peer->splicing->remote_max_htlc_inflight
+			= splice_remote_inflight_cap(peer,
+				splice_ack_tlvs->max_htlc_value_in_flight);
 	} else if (type == WIRE_TX_ACK_RBF) {
 		if (!fromwire_tx_ack_rbf(tmpctx,
 					 inmsg,
@@ -5018,6 +5064,9 @@ static void splice_initiator(struct peer *peer, const u8 *inmsg)
 					"Can't handle tx_ack_rbf because we"
 					" have no pending splice");
 		peer->splicing->remote_funding_pubkey = last_inflight(peer)->remote_funding;
+		peer->splicing->remote_max_htlc_inflight
+			= splice_remote_inflight_cap(peer,
+				ack_rbf_tlvs->max_htlc_value_in_flight);
 	}
 
 	if (!channel_id_eq(&channel_id, &peer->channel_id))
@@ -5246,7 +5295,8 @@ static void splice_initiator_user_finalized(struct peer *peer)
 					      ictx->current_psbt,
 					      true,
 					      peer->splicing->force_sign_first,
-					      false);
+					      false,
+					      peer->splicing->remote_max_htlc_inflight);
 
 	master_wait_sync_reply(tmpctx, peer, take(outmsg),
 			       WIRE_CHANNELD_GOT_INFLIGHT);
@@ -5268,6 +5318,8 @@ static void splice_initiator_user_finalized(struct peer *peer)
 	new_inflight->i_sent_sigs = false;
 	new_inflight->remote_tx_sigs = false;
 	new_inflight->feerate = peer->splicing->feerate_per_kw;
+	new_inflight->remote_max_htlc_inflight
+		= peer->splicing->remote_max_htlc_inflight;
 
 	audit_psbt(ictx->current_psbt, ictx->current_psbt);
 
@@ -6350,11 +6402,48 @@ static bool capture_premature_msg(const u8 ***shit_lnd_says, const u8 *msg)
 	return true;
 }
 
+/* lightning-blake2b/bolts#20, at the channel_reestablish exchange: if the
+ * peer's my_current_funding_locked is missing, or names neither our current
+ * funding (the last splice that locked) nor a pending splice, it lost its
+ * record of a lock and we use ours in its place.  Until the next exchange
+ * our offered HTLCs then keep within the cap it would take from the
+ * transaction it named, computed without the highest cap used at an earlier
+ * exchange.  We don't keep the caps of older splices, so we use the
+ * opening one, which is never more.  HTLCs we send again are not checked
+ * (channel_force_htlcs()), as the spec allows. */
+static bool substitute_funding_locked(struct peer *peer,
+				      const struct tlv_channel_reestablish_tlvs *recv_tlvs)
+{
+	const struct bitcoin_txid *named;
+	struct amount_msat *cap = &peer->channel->config[REMOTE].max_htlc_value_in_flight;
+
+	if (recv_tlvs && recv_tlvs->my_current_funding_locked) {
+		named = &recv_tlvs->my_current_funding_locked->my_current_funding_locked_txid;
+		if (bitcoin_txid_eq(named, &peer->channel->funding.txid))
+			return false;
+		for (size_t i = 0; i < tal_count(peer->splice_state->inflights); i++) {
+			if (bitcoin_txid_eq(named,
+					    &peer->splice_state->inflights[i]->outpoint.txid))
+				return false;
+		}
+	}
+
+	if (amount_msat_greater(*cap, peer->inflight_cap_opening)) {
+		status_info("Peer's my_current_funding_locked doesn't name our"
+			    " last splice_locked: our HTLCs keep to %s on this"
+			    " connection",
+			    fmt_amount_msat(tmpctx, peer->inflight_cap_opening));
+		*cap = peer->inflight_cap_opening;
+	}
+	return true;
+}
+
 static void peer_reconnect(struct peer *peer,
 			   const struct secret *last_remote_per_commit_secret)
 {
 	struct channel_id channel_id;
 	bool announcement_sigs_requested;
+	bool substituted;
 	/* Note: BOLT #2 uses these names! */
 	u64 next_commitment_number, next_revocation_number;
 	bool retransmit_revoke_and_ack, retransmit_commitment_signed;
@@ -6714,6 +6803,8 @@ static void peer_reconnect(struct peer *peer,
 		peer_write(peer->pps, take(msg));
 	}
 
+	substituted = substitute_funding_locked(peer, recv_tlvs);
+
 	/* BOLT-??? #2
 	 * A receiving node:
 	 *   - if splice transactions are pending and `my_current_funding_locked` matches one of
@@ -6900,7 +6991,10 @@ static void peer_reconnect(struct peer *peer,
 	tal_free(send_tlvs);
 
 	/* We've reestablished! */
-	wire_sync_write(MASTER_FD, take(towire_channeld_reestablished(NULL, announcement_sigs_requested)));
+	wire_sync_write(MASTER_FD,
+			take(towire_channeld_reestablished(NULL,
+							   announcement_sigs_requested,
+							   substituted)));
 
 	/* Corner case: we didn't send shutdown before because update_add_htlc
 	 * pending, but now they're cleared by restart, and we're actually
@@ -7582,6 +7676,7 @@ static void init_channel(struct peer *peer)
 				    &conf[LOCAL], &conf[REMOTE],
 				    &earlier_reserves,
 				    &earlier_reserves_floor,
+				    &peer->inflight_cap_opening,
 				    &fee_states,
 				    &peer->feerate_splice,
 				    &peer->feerate_min,

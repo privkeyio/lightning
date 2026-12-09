@@ -966,6 +966,7 @@ static void handle_add_inflight(struct lightningd *ld,
 	struct wally_psbt *psbt;
 	struct channel_inflight *inflight;
 	bool i_am_initiator, force_sign_first, i_sent_sigs;
+	struct amount_msat remote_max_htlc_inflight;
 
 	if (!fromwire_channeld_add_inflight(tmpctx,
 					    msg,
@@ -978,7 +979,8 @@ static void handle_add_inflight(struct lightningd *ld,
 					    &psbt,
 					    &i_am_initiator,
 					    &force_sign_first,
-					    &i_sent_sigs)) {
+					    &i_sent_sigs,
+					    &remote_max_htlc_inflight)) {
 		channel_internal_error(channel,
 				       "bad channel_add_inflight %s",
 				       tal_hex(channel, msg));
@@ -1027,6 +1029,7 @@ static void handle_add_inflight(struct lightningd *ld,
 				i_am_initiator,
 				force_sign_first,
 				i_sent_sigs);
+	inflight->remote_max_htlc_inflight = remote_max_htlc_inflight;
 
 	log_debug(channel->log, "lightningd adding inflight with txid %s",
 		  fmt_bitcoin_txid(tmpctx,
@@ -1481,13 +1484,15 @@ static void peer_got_shutdown(struct channel *channel, const u8 *msg)
 
 static void peer_channeld_reestablished(struct channel *channel, const u8* msg)
 {
-	bool announcement_sigs_requested;
-	if (!fromwire_channeld_reestablished(msg, &announcement_sigs_requested))
+	bool announcement_sigs_requested, substituted;
+	if (!fromwire_channeld_reestablished(msg, &announcement_sigs_requested,
+					     &substituted))
 		channel_internal_error(channel,
 				       "bad channeld_reestablished %s",
 				       tal_hex(channel, msg));
 
 	channel_gossip_channel_reestablished(channel, announcement_sigs_requested);
+	channel_inflight_cap_reestablished(channel, substituted);
 }
 
 void channel_fallen_behind(struct channel *channel)
@@ -2036,6 +2041,8 @@ bool peer_start_channeld(struct channel *channel,
 		infcopy->locked_scid = tal_dup_or_null(infcopy, struct short_channel_id, inflight->locked_scid);
 		infcopy->i_sent_sigs = inflight->i_sent_sigs;
 		infcopy->feerate = inflight->funding->feerate;
+		infcopy->remote_max_htlc_inflight
+			= inflight->remote_max_htlc_inflight;
 
 		tal_wally_start();
 		wally_psbt_clone_alloc(inflight->funding_psbt, 0, &infcopy->psbt);
@@ -2066,6 +2073,12 @@ bool peer_start_channeld(struct channel *channel,
 		their_config.channel_reserve = channel->pre_splice_reserves[REMOTE];
 	}
 
+	/* lightning-blake2b/bolts#20: channeld checks only the HTLCs we add
+	 * against the peer's max_htlc_value_in_flight, so it gets our sending
+	 * cap for this connection. */
+	their_config.max_htlc_value_in_flight
+		= channel_inflight_cap_start(channel, reconnected);
+
 	initmsg = towire_channeld_init(tmpctx,
 				       chainparams,
 				       ld->our_features,
@@ -2082,6 +2095,7 @@ bool peer_start_channeld(struct channel *channel,
 				       &their_config,
 				       channel->earlier_reserves,
 				       channel->earlier_reserves_floor,
+				       channel_inflight_cap_opening(channel),
 				       channel->fee_states,
 				       feerate_splice,
 				       min_feerate,

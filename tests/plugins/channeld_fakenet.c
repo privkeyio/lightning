@@ -1048,6 +1048,7 @@ static struct channel *handle_init(struct info *info, const u8 *init_msg)
 	struct channel_config conf[NUM_SIDES];
 	struct amount_sat *earlier_reserves;
 	bool earlier_reserves_floor;
+	struct amount_msat inflight_cap_opening;
 	struct bitcoin_outpoint funding;
 	enum side opener;
 	struct existing_htlc **htlcs;
@@ -1110,6 +1111,7 @@ static struct channel *handle_init(struct info *info, const u8 *init_msg)
 				    &conf[LOCAL], &conf[REMOTE],
 				    &earlier_reserves,
 				    &earlier_reserves_floor,
+				    &inflight_cap_opening,
 				    &info->fee_states,
 				    &feerate_splice,
 				    &feerate_min,
@@ -1193,7 +1195,7 @@ static struct channel *handle_init(struct info *info, const u8 *init_msg)
 	channel->htlcs = htlc_map;
 
 	status_debug("Created channel");
-	daemon_conn_send(info->dc, take(towire_channeld_reestablished(NULL, false)));
+	daemon_conn_send(info->dc, take(towire_channeld_reestablished(NULL, false, false)));
 
 	return channel;
 }

@@ -73,7 +73,7 @@ gossmods_from_listpeerchannels_(const tal_t *ctx,
 		bool enabled;
 		struct node_id dst;
 		struct amount_msat capacity_msat, spendable, receivable, fee_base[NUM_SIDES], htlc_min[NUM_SIDES], htlc_max[NUM_SIDES];
-		struct amount_msat max_total_in_htlc, max_total_out_htlc;
+		struct amount_msat max_total_in_htlc, max_total_out_htlc, max_send_htlc;
 		u32 fee_proportional[NUM_SIDES], cltv_delta[NUM_SIDES];
 		const char *state, *err;
 
@@ -83,6 +83,8 @@ gossmods_from_listpeerchannels_(const tal_t *ctx,
 
 		/* We do this to note if we have no remote update. */
 		fee_proportional[REMOTE] = -1U;
+		/* Absent before lightning-blake2b/bolts#20. */
+		max_send_htlc = AMOUNT_MSAT(UINT64_MAX);
 
 		err = json_scan(tmpctx, buf, channel,
 				"{short_channel_id?:%,"
@@ -91,6 +93,7 @@ gossmods_from_listpeerchannels_(const tal_t *ctx,
 				"receivable_msat?:%,"
 				"our_max_htlc_value_in_flight_msat?:%,"
 				"their_max_htlc_value_in_flight_msat?:%,"
+				"our_send_max_htlc_value_in_flight_msat?:%,"
 				"peer_connected:%,"
 				"state:%,"
 				"peer_id:%,"
@@ -115,6 +118,7 @@ gossmods_from_listpeerchannels_(const tal_t *ctx,
 				JSON_SCAN(json_to_msat, &receivable),
 				JSON_SCAN(json_to_msat, &max_total_in_htlc),
 				JSON_SCAN(json_to_msat, &max_total_out_htlc),
+				JSON_SCAN(json_to_msat, &max_send_htlc),
 				JSON_SCAN(json_to_bool, &enabled),
 				JSON_SCAN_TAL(tmpctx, json_strdup, &state),
 				JSON_SCAN(json_to_node_id, &dst),
@@ -134,6 +138,11 @@ gossmods_from_listpeerchannels_(const tal_t *ctx,
 			errx(1, "Bad listpeerchannels.channels %zu: %s",
 			     i, err);
 		}
+
+		/* What our HTLCs may total is our sending cap, which can be
+		 * below the peer's max_htlc_value_in_flight. */
+		if (amount_msat_less(max_send_htlc, max_total_out_htlc))
+			max_total_out_htlc = max_send_htlc;
 
 		/* Use alias if no scid.  Note: if alias is set, direction is present */
 		if (scidd.scid.u64 == 0 && alias.u64 != 0)

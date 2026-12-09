@@ -3,6 +3,7 @@
 #include <common/blockheight_states.h>
 #include <common/clock_time.h>
 #include <common/closing_fee.h>
+#include <common/features.h>
 #include <common/fee_states.h>
 #include <common/json_command.h>
 #include <common/randbytes.h>
@@ -444,6 +445,8 @@ struct channel *new_unsaved_channel(struct peer *peer,
 	channel->inflight_cap_peer_bit = false;
 	channel->inflight_cap_htlcmax = NULL;
 	channel->htlcmax_user = NULL;
+	channel->inflight_cap_conn = AMOUNT_MSAT(0);
+	channel->inflight_cap_conn_peer_bit = false;
 	/* Nothing happened yet */
 	memset(&channel->stats, 0, sizeof(channel->stats));
 	channel->state_changes = tal_arr(channel, struct channel_state_change *, 0);
@@ -508,11 +511,163 @@ struct amount_msat htlc_max_possible_send(const struct channel *channel)
 		return AMOUNT_MSAT(0);
 	}
 
-	if (amount_msat_less(channel->channel_info.their_config.max_htlc_value_in_flight,
+	if (amount_msat_less(channel_inflight_cap_for_sends(channel),
 			     lower_bound_msat))
-		lower_bound_msat = channel->channel_info.their_config.max_htlc_value_in_flight;
+		lower_bound_msat = channel_inflight_cap_for_sends(channel);
 
 	return lower_bound_msat;
+}
+
+/* lightning-blake2b/bolts#20.  their_config's max_htlc_value_in_flight is
+ * the cap we use for the peer: it rises at a channel_reestablish exchange
+ * with the values the peer set in splices that locked, as we set
+ * option_splice_inflight_cap, and never falls (an HTLC we offered under it
+ * may still be in flight).  Our offered HTLCs keep within the sending cap,
+ * which can be lower: the opening cap unless the peer set the bit at this
+ * exchange and the previous one, and otherwise the cap we used for the
+ * peer at the previous exchange, since a peer applying the caps as the
+ * channel loads may complete the lock only from our channel_reestablish. */
+struct amount_msat channel_inflight_cap_opening(const struct channel *channel)
+{
+	if (channel->inflight_cap_opening)
+		return *channel->inflight_cap_opening;
+	return channel->channel_info.their_config.max_htlc_value_in_flight;
+}
+
+struct amount_msat channel_inflight_cap_for_sends(const struct channel *channel)
+{
+	if (channel->inflight_cap_send)
+		return *channel->inflight_cap_send;
+	return channel_inflight_cap_opening(channel);
+}
+
+void channel_inflight_cap_locked(struct channel *channel,
+				 const struct channel_inflight *inflight)
+{
+	struct amount_msat cap = inflight->remote_max_htlc_inflight;
+
+	if (!amount_msat_greater(cap,
+				 channel->channel_info.their_config.max_htlc_value_in_flight))
+		return;
+	if (channel->inflight_cap_pending
+	    && !amount_msat_greater(cap, *channel->inflight_cap_pending))
+		return;
+
+	tal_free(channel->inflight_cap_pending);
+	channel->inflight_cap_pending = tal_dup(channel, struct amount_msat, &cap);
+	log_info(channel->log,
+		 "splice in-flight cap: the peer set %s for the splice that"
+		 " locked; it applies at the next channel_reestablish",
+		 fmt_amount_msat(tmpctx, cap));
+}
+
+struct amount_msat channel_inflight_cap_start(struct channel *channel,
+					      bool reconnected)
+{
+	struct amount_msat theirs
+		= channel->channel_info.their_config.max_htlc_value_in_flight;
+	bool peer_bit;
+
+	/* channeld restarting on the same connection (after tx_abort)
+	 * keeps the cap it had. */
+	if (!reconnected && !amount_msat_is_zero(channel->inflight_cap_conn))
+		return channel->inflight_cap_conn;
+
+	peer_bit = feature_offered(channel->peer->their_features,
+				   OPT_SPLICE_INFLIGHT_CAP);
+
+	/* their_config still holds the cap we used for the peer at the
+	 * previous exchange: the pending one only applies once
+	 * channel_reestablish is through, and it is never lower. */
+	if (peer_bit && channel->inflight_cap_peer_bit)
+		channel->inflight_cap_conn = theirs;
+	else
+		channel->inflight_cap_conn = channel_inflight_cap_opening(channel);
+	channel->inflight_cap_conn_peer_bit = peer_bit;
+
+	if (!amount_msat_eq(channel->inflight_cap_conn, theirs))
+		log_info(channel->log,
+			 "splice in-flight cap: our HTLCs keep to %s on this"
+			 " connection (the peer's cap is %s, and it %s"
+			 " option_splice_inflight_cap)",
+			 fmt_amount_msat(tmpctx, channel->inflight_cap_conn),
+			 fmt_amount_msat(tmpctx, theirs),
+			 peer_bit ? "sets" : "doesn't set");
+	return channel->inflight_cap_conn;
+}
+
+bool channel_inflight_cap_reestablished(struct channel *channel,
+					bool substituted)
+{
+	struct lightningd *ld = channel->peer->ld;
+	struct channel_config *theirs = &channel->channel_info.their_config;
+	struct amount_msat opening = channel_inflight_cap_opening(channel);
+	bool save = false;
+
+	if (amount_msat_is_zero(channel->inflight_cap_conn))
+		return false;
+
+	/* channeld already keeps to it. */
+	if (substituted
+	    && amount_msat_greater(channel->inflight_cap_conn, opening))
+		channel->inflight_cap_conn = opening;
+
+	/* We raise the cap we use for the peer only while we set the bit;
+	 * until then the values stay pending. */
+	if (channel->inflight_cap_pending
+	    && feature_offered(ld->our_features->bits[INIT_FEATURE],
+			       OPT_SPLICE_INFLIGHT_CAP)) {
+		if (amount_msat_greater(*channel->inflight_cap_pending,
+					theirs->max_htlc_value_in_flight)) {
+			if (!channel->inflight_cap_opening)
+				channel->inflight_cap_opening
+					= tal_dup(channel, struct amount_msat,
+						  &theirs->max_htlc_value_in_flight);
+			log_info(channel->log,
+				 "splice in-flight cap: the peer's rises to %s"
+				 " (was %s)",
+				 fmt_amount_msat(tmpctx,
+						 *channel->inflight_cap_pending),
+				 fmt_amount_msat(tmpctx,
+						 theirs->max_htlc_value_in_flight));
+			theirs->max_htlc_value_in_flight
+				= *channel->inflight_cap_pending;
+		}
+		channel->inflight_cap_pending
+			= tal_free(channel->inflight_cap_pending);
+		save = true;
+	}
+
+	/* Nothing to remember for a channel whose cap no splice raised:
+	 * no record means the opening cap and the bit not set, which is
+	 * the same. */
+	if (channel->inflight_cap_opening || channel->inflight_cap_send) {
+		if (!channel->inflight_cap_send
+		    || !amount_msat_eq(*channel->inflight_cap_send,
+				       channel->inflight_cap_conn)) {
+			tal_free(channel->inflight_cap_send);
+			channel->inflight_cap_send
+				= tal_dup(channel, struct amount_msat,
+					  &channel->inflight_cap_conn);
+			save = true;
+		}
+		if (channel->inflight_cap_peer_bit
+		    != channel->inflight_cap_conn_peer_bit) {
+			channel->inflight_cap_peer_bit
+				= channel->inflight_cap_conn_peer_bit;
+			save = true;
+		}
+	}
+
+	if (save)
+		wallet_channel_save(ld->wallet, channel);
+	return false;
+}
+
+void channel_inflight_cap_disconnect(struct channel *channel)
+{
+	channel->inflight_cap_conn = AMOUNT_MSAT(0);
+	channel->inflight_cap_conn_peer_bit = false;
 }
 
 struct channel *new_channel(struct peer *peer, u64 dbid,
@@ -627,6 +782,8 @@ struct channel *new_channel(struct peer *peer, u64 dbid,
 	channel->inflight_cap_peer_bit = false;
 	channel->inflight_cap_htlcmax = NULL;
 	channel->htlcmax_user = NULL;
+	channel->inflight_cap_conn = AMOUNT_MSAT(0);
+	channel->inflight_cap_conn_peer_bit = false;
 
 	if (!log) {
 		channel->log = new_logger(channel,

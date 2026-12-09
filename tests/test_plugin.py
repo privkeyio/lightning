@@ -4012,6 +4012,8 @@ def test_sql(node_factory, bitcoind):
                          'type': 'msat'},
                         {'name': 'our_max_htlc_value_in_flight_msat',
                          'type': 'msat'},
+                        {'name': 'our_send_max_htlc_value_in_flight_msat',
+                         'type': 'msat'},
                         {'name': 'their_reserve_msat',
                          'type': 'msat'},
                         {'name': 'our_reserve_msat',
