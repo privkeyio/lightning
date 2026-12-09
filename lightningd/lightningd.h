@@ -386,6 +386,17 @@ struct lightningd {
 	/* Contribute this many sats in every splice_ack, without funding it */
 	u64 dev_splice_ack_contribution;
 
+	/* Require this max_htlc_value_in_flight at opening (0: the most) */
+	u64 dev_max_htlc_value_in_flight;
+
+	/* Set max_htlc_value_in_flight in splice_init and splice_ack to this
+	 * percent of the new capacity, and apply it to our side once the
+	 * splice locks (lightning-blake2b/bolts#20).  0: never. */
+	u32 dev_splice_inflight_cap_pct;
+	/* The same in tx_init_rbf and tx_ack_rbf (0: none, so the value of
+	 * an earlier attempt applies) */
+	u32 dev_splice_rbf_inflight_cap_pct;
+
 	/* Let splice_init propose an RBF below 25/24 of the last feerate, so
 	 * the peer's refusal can be tested. */
 	bool dev_splice_rbf_any_feerate;
