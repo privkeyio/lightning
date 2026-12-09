@@ -393,6 +393,11 @@ struct channel {
 	/* The htlc_maximum_msat the operator set with setchannel (NULL:
 	 * never set): the sending cap bounds it, but doesn't replace it. */
 	struct amount_msat *htlcmax_user;
+	/* Memory only: the sending cap taken for this connection, and
+	 * whether the peer set option_splice_inflight_cap on it (0 / false
+	 * when not connected). */
+	struct amount_msat inflight_cap_conn;
+	bool inflight_cap_conn_peer_bit;
 
 	/* Last time we had a stable connection, if any (0 = none) */
 	u64 last_stable_connection;
@@ -1005,6 +1010,32 @@ void channel_set_last_tx(struct channel *channel,
  * earlier reserves, as in channeld, unless the floor is on.  Returns true
  * if it ended. */
 bool channel_end_reserve_leniency(struct channel *channel);
+
+/* lightning-blake2b/bolts#20.  The peer's max_htlc_value_in_flight at
+ * channel opening. */
+struct amount_msat channel_inflight_cap_opening(const struct channel *channel);
+
+/* Our sending cap: the most our offered HTLCs may total, as taken at the
+ * last channel_reestablish exchange, which holds while the peer is
+ * offline too. */
+struct amount_msat channel_inflight_cap_for_sends(const struct channel *channel);
+
+/* A splice locked: the peer's cap from it applies at the next exchange. */
+void channel_inflight_cap_locked(struct channel *channel,
+				 const struct channel_inflight *inflight);
+
+/* channeld starts: the sending cap to give it for this connection. */
+struct amount_msat channel_inflight_cap_start(struct channel *channel,
+					      bool reconnected);
+
+/* channel_reestablish is through: apply the peer's cap, and record the
+ * sending cap and the peer's bit.  Returns true if we should send a new
+ * channel_update. */
+bool channel_inflight_cap_reestablished(struct channel *channel,
+					bool substituted);
+
+/* The peer disconnected. */
+void channel_inflight_cap_disconnect(struct channel *channel);
 
 static inline bool channel_has(const struct channel *channel, int f)
 {

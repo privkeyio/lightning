@@ -158,6 +158,9 @@ static const struct feature_style feature_styles[] = {
 	  .copy_style = { [INIT_FEATURE] = FEATURE_REPRESENT,
 			  [NODE_ANNOUNCE_FEATURE] = FEATURE_REPRESENT,
 			  [CHANNEL_FEATURE] = FEATURE_DONT_REPRESENT} },
+	{ OPT_SPLICE_INFLIGHT_CAP,
+	  .copy_style = { [INIT_FEATURE] = FEATURE_REPRESENT_AS_OPTIONAL,
+			  [NODE_ANNOUNCE_FEATURE] = FEATURE_REPRESENT_AS_OPTIONAL } },
 };
 
 struct dependency {
@@ -174,6 +177,8 @@ static const struct dependency feature_deps[] = {
 	{ OPT_BASIC_MPP, OPT_PAYMENT_SECRET },
 	/* The unified hash does not exist without the rules that define it. */
 	{ OPT_UNIFIED_SIGS, OPT_BLAKE2B },
+	/* The caps it applies are set in splices. */
+	{ OPT_SPLICE_INFLIGHT_CAP, OPT_SPLICE },
 };
 
 static void trim_features(u8 **features)
@@ -512,6 +517,8 @@ const char *feature_name(const tal_t *ctx, size_t f)
 		return tal_fmt(ctx, "option_blake2b/%s", (f & 1) ? "odd" : "even");
 	if (COMPULSORY_FEATURE(f) == OPT_UNIFIED_SIGS)
 		return tal_fmt(ctx, "option_unified_sigs/%s", (f & 1) ? "odd" : "even");
+	if (COMPULSORY_FEATURE(f) == OPT_SPLICE_INFLIGHT_CAP)
+		return tal_fmt(ctx, "option_splice_inflight_cap/%s", (f & 1) ? "odd" : "even");
 	if (f / 2 >= ARRAY_SIZE(fnames) || !fnames[f / 2])
 		return tal_fmt(ctx, "option_unknown_%zu/%s",
 			       COMPULSORY_FEATURE(f), (f & 1) ? "odd" : "even");

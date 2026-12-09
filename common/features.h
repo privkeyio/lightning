@@ -161,5 +161,8 @@ struct feature_set *feature_set_dup(const tal_t *ctx,
 #define OPT_BLAKE2B 512
 /* Provisional signing capability; persisted as a channel type modifier. */
 #define OPT_UNIFIED_SIGS 514
+/* lightning-blake2b/bolts#20: we apply the max_htlc_value_in_flight a peer
+ * sets in a splice, so it may offer us HTLCs above its opening cap. */
+#define OPT_SPLICE_INFLIGHT_CAP 516
 
 #endif /* LIGHTNING_COMMON_FEATURES_H */
