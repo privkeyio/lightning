@@ -949,6 +949,7 @@ static struct feature_set *default_features(const tal_t *ctx)
 		/* Removed later for elements */
 		OPTIONAL_FEATURE(OPT_ANCHORS_ZERO_FEE_HTLC_TX),
 		OPTIONAL_FEATURE(OPT_SPLICE),
+		OPTIONAL_FEATURE(OPT_SPLICE_INFLIGHT_CAP),
 	};
 
 	for (size_t i = 0; i < ARRAY_SIZE(features); i++) {

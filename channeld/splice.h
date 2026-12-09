@@ -67,6 +67,8 @@ struct splicing {
 	struct witness **inws;
 	/* Their channel funding signature */
 	struct bitcoin_signature *their_sig;
+	/* The max_htlc_value_in_flight they set for this attempt, or 0 */
+	struct amount_msat remote_max_htlc_inflight;
 };
 
 /* Sets `splice` items to default values */

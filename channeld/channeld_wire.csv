@@ -31,6 +31,8 @@ msgdata,channeld_init,their_config,channel_config,
 msgdata,channeld_init,num_earlier_reserves,u16,
 msgdata,channeld_init,earlier_reserves,amount_sat,num_earlier_reserves
 msgdata,channeld_init,earlier_reserves_floor,bool,
+# The peer's max_htlc_value_in_flight at opening (lightning-blake2b/bolts#20)
+msgdata,channeld_init,inflight_cap_opening,amount_msat,
 msgdata,channeld_init,fee_states,fee_states,
 msgdata,channeld_init,feerate_splice,u32,
 msgdata,channeld_init,feerate_min,u32,
@@ -96,6 +98,8 @@ msgdata,channeld_init,dev_splice_ack_contribution,u64,
 # channeld->lightningd: successfully negotated reestablishment.
 msgtype,channeld_reestablished,1101
 msgdata,channeld_reestablished,announcement_sigs_requested,bool,
+# We used our last splice_locked in place of the peer's my_current_funding_locked
+msgdata,channeld_reestablished,substituted_funding_locked,bool,
 
 # master->channeld funding hit new depth(funding locked if >= lock depth)
 # short_channel_id != NULL once we have 3+ confirmations
@@ -289,6 +293,7 @@ msgdata,channeld_add_inflight,psbt,wally_psbt,
 msgdata,channeld_add_inflight,i_am_initiator,bool,
 msgdata,channeld_add_inflight,force_sign_first,bool,
 msgdata,channeld_add_inflight,i_sent_sigs,bool,
+msgdata,channeld_add_inflight,remote_max_htlc_inflight,amount_msat,
 
 # master->channeld: Inflight saved successfully
 msgtype,channeld_got_inflight,7217
