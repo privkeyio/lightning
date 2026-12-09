@@ -2561,7 +2561,7 @@ void update_channel_from_inflight(struct lightningd *ld,
 	 * peers refuse that channel_update. */
 	if (amount_msat_greater(channel->htlc_maximum_msat,
 				htlc_max_possible_send(channel)))
-		channel->htlc_maximum_msat = htlc_max_possible_send(channel);
+		channel_htlcmax_lower(channel, htlc_max_possible_send(channel));
 
 	wallet_channel_save(ld->wallet, channel);
 }
@@ -4034,6 +4034,16 @@ static void set_channel_config(struct command *cmd, struct channel *channel,
 			channel->htlc_maximum_msat = actual_max;
 		} else
 			channel->htlc_maximum_msat = *htlc_max;
+		/* Where the sending cap or a splice moves htlc_maximum_msat
+		 * (lightning-blake2b/bolts#20), it keeps to the value asked
+		 * for, as far as the channel can send it.  A value above
+		 * that is kept too: the channel then follows its capacity up
+		 * to it, never past it. */
+		tal_free(channel->htlcmax_user);
+		tal_free(channel->inflight_cap_htlcmax);
+		channel->inflight_cap_htlcmax = NULL;
+		channel->htlcmax_user
+			= tal_dup(channel, struct amount_msat, htlc_max);
 	}
 	if (ignore_fee_limits)
 		channel->ignore_fee_limits = *ignore_fee_limits;

@@ -33682,7 +33682,8 @@
           "htlcmax": {
             "type": "msat",
             "description": [
-              "Value that limits how large an HTLC we will forward: if omitted, it is unchanged. It can be a whole number, or a whole number ending in *msat* or *sat*, or a number with three decimal places ending in *sat*, or a number with 1 to 11 decimal places ending in *btc*. Note that *htlcmax* only applies to forwarded HTLCs: we can still send larger payments ourselves."
+              "Value that limits how large an HTLC we will forward: if omitted, it is unchanged. It can be a whole number, or a whole number ending in *msat* or *sat*, or a number with three decimal places ending in *sat*, or a number with 1 to 11 decimal places ending in *btc*. Note that *htlcmax* only applies to forwarded HTLCs: we can still send larger payments ourselves.",
+              "On a channel whose peer raised its *max_htlc_value_in_flight_msat* in a splice (lightning-blake2b/bolts#20), the most we can send changes at reconnections: a value below it stays (lowered only while the channel can't send that much, and restored afterwards), while a value at or above it (for example a very large one) makes *htlcmax* follow the most the channel can send, as it does by default."
             ],
             "default": "no effective limit"
           },

@@ -1484,15 +1484,18 @@ static void peer_got_shutdown(struct channel *channel, const u8 *msg)
 
 static void peer_channeld_reestablished(struct channel *channel, const u8* msg)
 {
-	bool announcement_sigs_requested, substituted;
+	bool announcement_sigs_requested, substituted, raised;
 	if (!fromwire_channeld_reestablished(msg, &announcement_sigs_requested,
 					     &substituted))
 		channel_internal_error(channel,
 				       "bad channeld_reestablished %s",
 				       tal_hex(channel, msg));
 
+	/* First, so a channel_update made below keeps to the sending cap */
+	raised = channel_inflight_cap_reestablished(channel, substituted);
 	channel_gossip_channel_reestablished(channel, announcement_sigs_requested);
-	channel_inflight_cap_reestablished(channel, substituted);
+	if (raised)
+		channel_gossip_update(channel);
 }
 
 void channel_fallen_behind(struct channel *channel)
