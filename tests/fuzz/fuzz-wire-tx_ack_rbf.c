@@ -34,6 +34,9 @@ static bool equal(const struct tx_ack_rbf *x, const struct tx_ack_rbf *y)
 	if (!tal_arr_eq(x->tlvs->funding_output_contribution,
 			y->tlvs->funding_output_contribution))
 		return false;
+	if (!tal_arr_eq(x->tlvs->max_htlc_value_in_flight,
+			y->tlvs->max_htlc_value_in_flight))
+		return false;
 
 	return !!x->tlvs->require_confirmed_inputs ==
 	       !!y->tlvs->require_confirmed_inputs;
