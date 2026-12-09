@@ -934,6 +934,22 @@ static void dev_register_opts(struct lightningd *ld)
 		       opt_set_u64, opt_show_u64,
 		       &ld->dev_splice_ack_contribution,
 		       "Contribute this many sats in every splice_ack, without funding it");
+	clnopt_witharg("--dev-max-htlc-value-in-flight", OPT_DEV|OPT_SHOWINT,
+		       opt_set_u64, opt_show_u64,
+		       &ld->dev_max_htlc_value_in_flight,
+		       "Require this max_htlc_value_in_flight_msat of peers"
+		       " in new channels");
+	clnopt_witharg("--dev-splice-inflight-cap-pct", OPT_DEV|OPT_SHOWINT,
+		       opt_set_u32, opt_show_u32,
+		       &ld->dev_splice_inflight_cap_pct,
+		       "Set max_htlc_value_in_flight in splice_init and"
+		       " splice_ack to this percent of the new capacity, and"
+		       " apply it once the splice locks");
+	clnopt_witharg("--dev-splice-rbf-inflight-cap-pct", OPT_DEV|OPT_SHOWINT,
+		       opt_set_u32, opt_show_u32,
+		       &ld->dev_splice_rbf_inflight_cap_pct,
+		       "Set max_htlc_value_in_flight in tx_init_rbf and"
+		       " tx_ack_rbf to this percent of the new capacity");
 	clnopt_noarg("--dev-splice-rbf-any-feerate", OPT_DEV,
 		     opt_set_bool,
 		     &ld->dev_splice_rbf_any_feerate,
