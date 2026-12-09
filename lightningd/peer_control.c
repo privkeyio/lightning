@@ -1325,6 +1325,12 @@ static void NON_NULL_ARGS(1, 2, 4, 5) json_add_channel(struct command *cmd,
 	json_add_amount_msat(
 	    response, "our_max_htlc_value_in_flight_msat",
 	    channel->our_config.max_htlc_value_in_flight);
+	/* Below their_config's while a splice raised it but the peer hasn't
+	 * set option_splice_inflight_cap for two exchanges in a row
+	 * (lightning-blake2b/bolts#20). */
+	json_add_amount_msat(
+	    response, "our_send_max_htlc_value_in_flight_msat",
+	    channel_inflight_cap_for_sends(channel));
 
 	/* The `channel_reserve_satoshis` is imposed on
 	 * the *other* side (see `channel_reserve_msat`
@@ -2414,8 +2420,10 @@ static void peer_disconnected(struct lightningd *ld,
 
 		/* Note: we don't force subds to stop.  They should exit soon,
 		 * but if we get a (re)connection we'll force them to stop */
-		list_for_each(&p->channels, channel, list)
+		list_for_each(&p->channels, channel, list) {
 			channel_gossip_channel_disconnect(channel);
+			channel_inflight_cap_disconnect(channel);
+		}
 	}
 
 	/* If you were trying to connect, it failed. */
@@ -2533,6 +2541,11 @@ void update_channel_from_inflight(struct lightningd *ld,
 		channel->pre_splice_reserves[REMOTE]
 			= channel->channel_info.their_config.channel_reserve;
 	}
+
+	/* The peer's max_htlc_value_in_flight from it, at the next
+	 * channel_reestablish exchange (lightning-blake2b/bolts#20) */
+	if (is_splice)
+		channel_inflight_cap_locked(channel, inflight);
 
 	/* Update the reserve */
 	channel_update_reserve(channel,
@@ -4010,6 +4023,21 @@ static void set_channel_config(struct command *cmd, struct channel *channel,
 			channel->htlc_maximum_msat = actual_max;
 		} else
 			channel->htlc_maximum_msat = *htlc_max;
+		/* Where the sending cap moves htlc_maximum_msat
+		 * (lightning-blake2b/bolts#20), it keeps to this value, as
+		 * far as the cap allows.  At or above the most the channel
+		 * can send, it follows that instead, as by default. */
+		tal_free(channel->htlcmax_user);
+		tal_free(channel->inflight_cap_htlcmax);
+		channel->htlcmax_user = NULL;
+		channel->inflight_cap_htlcmax = NULL;
+		if (amount_msat_greater_eq(*htlc_max, actual_max))
+			channel->inflight_cap_htlcmax
+				= tal_dup(channel, struct amount_msat,
+					  &channel->htlc_maximum_msat);
+		else
+			channel->htlcmax_user
+				= tal_dup(channel, struct amount_msat, htlc_max);
 	}
 	if (ignore_fee_limits)
 		channel->ignore_fee_limits = *ignore_fee_limits;

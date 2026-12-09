@@ -1410,6 +1410,7 @@ impl From<responses::ListpeerchannelsChannels> for pb::ListpeerchannelsChannels 
             opener: c.opener as i32,
             our_max_htlc_value_in_flight_msat: c.our_max_htlc_value_in_flight_msat.map(|f| f.into()), // Rule #2 for type msat?
             our_reserve_msat: c.our_reserve_msat.map(|f| f.into()), // Rule #2 for type msat?
+            our_send_max_htlc_value_in_flight_msat: c.our_send_max_htlc_value_in_flight_msat.map(|f| f.into()), // Rule #2 for type msat?
             our_to_self_delay: c.our_to_self_delay, // Rule #2 for type u32?
             out_fulfilled_msat: c.out_fulfilled_msat.map(|f| f.into()), // Rule #2 for type msat?
             out_offered_msat: c.out_offered_msat.map(|f| f.into()), // Rule #2 for type msat?

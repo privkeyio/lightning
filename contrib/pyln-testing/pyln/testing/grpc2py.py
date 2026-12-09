@@ -1037,6 +1037,7 @@ def listpeerchannels_channels2py(m):
         "next_feerate": m.next_feerate,  # PrimitiveField in generate_composite
         "our_max_htlc_value_in_flight_msat": amount2msat(m.our_max_htlc_value_in_flight_msat),  # PrimitiveField in generate_composite
         "our_reserve_msat": amount2msat(m.our_reserve_msat),  # PrimitiveField in generate_composite
+        "our_send_max_htlc_value_in_flight_msat": amount2msat(m.our_send_max_htlc_value_in_flight_msat),  # PrimitiveField in generate_composite
         "our_to_self_delay": m.our_to_self_delay,  # PrimitiveField in generate_composite
         "out_fulfilled_msat": amount2msat(m.out_fulfilled_msat),  # PrimitiveField in generate_composite
         "out_offered_msat": amount2msat(m.out_offered_msat),  # PrimitiveField in generate_composite

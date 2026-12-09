@@ -25443,6 +25443,13 @@
                     "Cap on total value of outstanding HTLCs we accept from the remote node. This limits the total amount in flight we can receive through this channel."
                   ]
                 },
+                "our_send_max_htlc_value_in_flight_msat": {
+                  "type": "msat",
+                  "added": "v26.06",
+                  "description": [
+                    "Cap on total value of outstanding HTLCs we offer to the remote node, as taken at the last reconnection. It is *their_max_htlc_value_in_flight_msat*, or lower after a splice raised that (lightning-blake2b/bolts#20) until the peer has set option_splice_inflight_cap at two reconnections in a row."
+                  ]
+                },
                 "their_reserve_msat": {
                   "type": "msat",
                   "description": [
@@ -25934,6 +25941,7 @@
                       "max_htlc_value_in_flight_msat": {},
                       "our_max_htlc_value_in_flight_msat": {},
                       "their_max_htlc_value_in_flight_msat": {},
+                      "our_send_max_htlc_value_in_flight_msat": {},
                       "our_channel_reserve_satoshis": {},
                       "their_channel_reserve_satoshis": {},
                       "spendable_satoshis": {},
@@ -26034,6 +26042,7 @@
                       "max_htlc_value_in_flight_msat": {},
                       "our_max_htlc_value_in_flight_msat": {},
                       "their_max_htlc_value_in_flight_msat": {},
+                      "our_send_max_htlc_value_in_flight_msat": {},
                       "our_channel_reserve_satoshis": {},
                       "their_channel_reserve_satoshis": {},
                       "spendable_satoshis": {},
@@ -26133,6 +26142,7 @@
                       "max_htlc_value_in_flight_msat": {},
                       "our_max_htlc_value_in_flight_msat": {},
                       "their_max_htlc_value_in_flight_msat": {},
+                      "our_send_max_htlc_value_in_flight_msat": {},
                       "our_channel_reserve_satoshis": {},
                       "their_channel_reserve_satoshis": {},
                       "spendable_satoshis": {},
@@ -26233,6 +26243,7 @@
                       "max_htlc_value_in_flight_msat": {},
                       "our_max_htlc_value_in_flight_msat": {},
                       "their_max_htlc_value_in_flight_msat": {},
+                      "our_send_max_htlc_value_in_flight_msat": {},
                       "our_channel_reserve_satoshis": {},
                       "their_channel_reserve_satoshis": {},
                       "spendable_satoshis": {},
@@ -26399,6 +26410,7 @@
                 "dust_limit_msat": 546000,
                 "their_max_htlc_value_in_flight_msat": 18446744073709552000,
                 "our_max_htlc_value_in_flight_msat": 18446744073709552000,
+                "our_send_max_htlc_value_in_flight_msat": 18446744073709552000,
                 "their_reserve_msat": 10000000,
                 "our_reserve_msat": 10000000,
                 "spendable_msat": 363951708,
@@ -26529,6 +26541,7 @@
                 "dust_limit_msat": 546000,
                 "their_max_htlc_value_in_flight_msat": 18446744073709552000,
                 "our_max_htlc_value_in_flight_msat": 18446744073709552000,
+                "our_send_max_htlc_value_in_flight_msat": 18446744073709552000,
                 "their_reserve_msat": 10000000,
                 "our_reserve_msat": 10000000,
                 "spendable_msat": 363951708,
@@ -26653,6 +26666,7 @@
                 "dust_limit_msat": 546000,
                 "their_max_htlc_value_in_flight_msat": 18446744073709552000,
                 "our_max_htlc_value_in_flight_msat": 18446744073709552000,
+                "our_send_max_htlc_value_in_flight_msat": 18446744073709552000,
                 "their_reserve_msat": 546000,
                 "our_reserve_msat": 546000,
                 "spendable_msat": 8172000,
@@ -33668,7 +33682,8 @@
           "htlcmax": {
             "type": "msat",
             "description": [
-              "Value that limits how large an HTLC we will forward: if omitted, it is unchanged. It can be a whole number, or a whole number ending in *msat* or *sat*, or a number with three decimal places ending in *sat*, or a number with 1 to 11 decimal places ending in *btc*. Note that *htlcmax* only applies to forwarded HTLCs: we can still send larger payments ourselves."
+              "Value that limits how large an HTLC we will forward: if omitted, it is unchanged. It can be a whole number, or a whole number ending in *msat* or *sat*, or a number with three decimal places ending in *sat*, or a number with 1 to 11 decimal places ending in *btc*. Note that *htlcmax* only applies to forwarded HTLCs: we can still send larger payments ourselves.",
+              "On a channel whose peer raised its *max_htlc_value_in_flight_msat* in a splice (lightning-blake2b/bolts#20), the most we can send changes at reconnections: a value below it stays (lowered only while the channel can't send that much, and restored afterwards), while a value at or above it (for example a very large one) makes *htlcmax* follow the most the channel can send, as it does by default."
             ],
             "default": "no effective limit"
           },

@@ -35,6 +35,7 @@ struct inflight *fromwire_inflight(const tal_t *ctx, const u8 **cursor, size_t *
 	}
 	inflight->i_sent_sigs = fromwire_bool(cursor, max);
 	inflight->feerate = fromwire_u32(cursor, max);
+	inflight->remote_max_htlc_inflight = fromwire_amount_msat(cursor, max);
 
 	return inflight;
 }
@@ -59,4 +60,5 @@ void towire_inflight(u8 **pptr, const struct inflight *inflight)
 		towire_short_channel_id(pptr, *inflight->locked_scid);
 	towire_bool(pptr, inflight->i_sent_sigs);
 	towire_u32(pptr, inflight->feerate);
+	towire_amount_msat(pptr, inflight->remote_max_htlc_inflight);
 }

@@ -966,6 +966,7 @@ static void handle_add_inflight(struct lightningd *ld,
 	struct wally_psbt *psbt;
 	struct channel_inflight *inflight;
 	bool i_am_initiator, force_sign_first, i_sent_sigs;
+	struct amount_msat remote_max_htlc_inflight;
 
 	if (!fromwire_channeld_add_inflight(tmpctx,
 					    msg,
@@ -978,7 +979,8 @@ static void handle_add_inflight(struct lightningd *ld,
 					    &psbt,
 					    &i_am_initiator,
 					    &force_sign_first,
-					    &i_sent_sigs)) {
+					    &i_sent_sigs,
+					    &remote_max_htlc_inflight)) {
 		channel_internal_error(channel,
 				       "bad channel_add_inflight %s",
 				       tal_hex(channel, msg));
@@ -1027,6 +1029,7 @@ static void handle_add_inflight(struct lightningd *ld,
 				i_am_initiator,
 				force_sign_first,
 				i_sent_sigs);
+	inflight->remote_max_htlc_inflight = remote_max_htlc_inflight;
 
 	log_debug(channel->log, "lightningd adding inflight with txid %s",
 		  fmt_bitcoin_txid(tmpctx,
@@ -1479,15 +1482,50 @@ static void peer_got_shutdown(struct channel *channel, const u8 *msg)
 	wallet_channel_save(ld->wallet, channel);
 }
 
+/* Testing (--dev-splice-inflight-cap-pct): we set that percent of each
+ * splice's capacity as our max_htlc_value_in_flight, so at each exchange
+ * we take as much from the peer, while we set option_splice_inflight_cap
+ * (lightning-blake2b/bolts#20).  channeld applies it from its next start:
+ * the peer offers more only one exchange later.  It never falls. */
+static void dev_raise_own_inflight_cap(struct channel *channel)
+{
+	struct lightningd *ld = channel->peer->ld;
+	struct amount_msat ours;
+
+	if (!ld->dev_splice_inflight_cap_pct
+	    || !feature_offered(ld->our_features->bits[INIT_FEATURE],
+				OPT_SPLICE_INFLIGHT_CAP)
+	    || !amount_sat_to_msat(&ours, channel->funding_sats))
+		return;
+	ours.millisatoshis = ours.millisatoshis / 100 /* Raw: dev */
+		* ld->dev_splice_inflight_cap_pct;
+	if (!amount_msat_greater(ours,
+				 channel->our_config.max_htlc_value_in_flight))
+		return;
+
+	log_info(channel->log, "splice in-flight cap: ours rises to %s",
+		 fmt_amount_msat(tmpctx, ours));
+	channel->our_config.max_htlc_value_in_flight = ours;
+	wallet_channel_save(ld->wallet, channel);
+}
+
 static void peer_channeld_reestablished(struct channel *channel, const u8* msg)
 {
-	bool announcement_sigs_requested;
-	if (!fromwire_channeld_reestablished(msg, &announcement_sigs_requested))
+	bool announcement_sigs_requested, substituted, raised;
+	if (!fromwire_channeld_reestablished(msg, &announcement_sigs_requested,
+					     &substituted))
 		channel_internal_error(channel,
 				       "bad channeld_reestablished %s",
 				       tal_hex(channel, msg));
 
+	if (channel->peer->ld->developer)
+		dev_raise_own_inflight_cap(channel);
+
+	/* First, so a channel_update made below keeps to the sending cap */
+	raised = channel_inflight_cap_reestablished(channel, substituted);
 	channel_gossip_channel_reestablished(channel, announcement_sigs_requested);
+	if (raised)
+		channel_gossip_update(channel);
 }
 
 void channel_fallen_behind(struct channel *channel)
@@ -2036,6 +2074,8 @@ bool peer_start_channeld(struct channel *channel,
 		infcopy->locked_scid = tal_dup_or_null(infcopy, struct short_channel_id, inflight->locked_scid);
 		infcopy->i_sent_sigs = inflight->i_sent_sigs;
 		infcopy->feerate = inflight->funding->feerate;
+		infcopy->remote_max_htlc_inflight
+			= inflight->remote_max_htlc_inflight;
 
 		tal_wally_start();
 		wally_psbt_clone_alloc(inflight->funding_psbt, 0, &infcopy->psbt);
@@ -2066,6 +2106,12 @@ bool peer_start_channeld(struct channel *channel,
 		their_config.channel_reserve = channel->pre_splice_reserves[REMOTE];
 	}
 
+	/* lightning-blake2b/bolts#20: channeld checks only the HTLCs we add
+	 * against the peer's max_htlc_value_in_flight, so it gets our sending
+	 * cap for this connection. */
+	their_config.max_htlc_value_in_flight
+		= channel_inflight_cap_start(channel, reconnected);
+
 	initmsg = towire_channeld_init(tmpctx,
 				       chainparams,
 				       ld->our_features,
@@ -2082,6 +2128,7 @@ bool peer_start_channeld(struct channel *channel,
 				       &their_config,
 				       channel->earlier_reserves,
 				       channel->earlier_reserves_floor,
+				       channel_inflight_cap_opening(channel),
 				       channel->fee_states,
 				       feerate_splice,
 				       min_feerate,
@@ -2139,7 +2186,9 @@ bool peer_start_channeld(struct channel *channel,
 				       ld->dev_splice_warn_instead_of_sigs,
 				       ld->dev_delay_confirmed_stfu,
 				       ld->dev_shutdown_during_splice,
-				       ld->dev_splice_ack_contribution);
+				       ld->dev_splice_ack_contribution,
+				       ld->dev_splice_inflight_cap_pct,
+				       ld->dev_splice_rbf_inflight_cap_pct);
 
 	/* We don't expect a response: we are triggered by funding_depth_cb. */
 	subd_send_msg(channel->owner, take(initmsg));

@@ -47,6 +47,7 @@ struct splicing *splicing_new(const tal_t *ctx)
 	splicing->tx_sig_msg = NULL;
 	splicing->inws = NULL;
 	splicing->their_sig = NULL;
+	splicing->remote_max_htlc_inflight = AMOUNT_MSAT(0);
 
 	return splicing;
 }

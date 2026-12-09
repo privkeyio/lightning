@@ -192,6 +192,17 @@ struct peer {
 	/* Contribute this many sats in every splice_ack, without funding it */
 	u64 dev_splice_ack_contribution;
 
+	/* Set max_htlc_value_in_flight in splice_init and splice_ack to this
+	 * percent of the new capacity (0: never) */
+	u32 dev_splice_inflight_cap_pct;
+	/* The same, in tx_init_rbf and tx_ack_rbf */
+	u32 dev_splice_rbf_inflight_cap_pct;
+
+	/* The peer's max_htlc_value_in_flight at channel opening: our sending
+	 * cap if we substitute its my_current_funding_locked
+	 * (lightning-blake2b/bolts#20). */
+	struct amount_msat inflight_cap_opening;
+
 	/* Signing second, send a warning instead of tx_signatures */
 	bool dev_splice_warn_instead_of_sigs;
 
@@ -1925,6 +1936,56 @@ static struct inflight *last_inflight(const struct peer *peer)
 		return peer->splice_state->inflights[count - 1];
 
 	return NULL;
+}
+
+/* lightning-blake2b/bolts#20: the max_htlc_value_in_flight our peer set for
+ * this attempt (0 for none).  An RBF attempt without it keeps the one from
+ * the last earlier attempt both of us sent tx_signatures for, or from
+ * splice_init / splice_ack if none got that far.
+ *
+ * This relies on inflights[] being in attempt order: channeld appends each
+ * attempt as it is negotiated, and lightningd loads them ORDER BY
+ * funding_feerate (wallet_channel_load_inflights()), which is the same
+ * order since each RBF attempt must raise the feerate.  The attempt being
+ * negotiated isn't in it yet, so inflights[0] is the splice_init one. */
+static struct amount_msat splice_remote_inflight_cap(const struct peer *peer,
+						     const struct amount_msat *tlv)
+{
+	struct inflight **inflights = peer->splice_state->inflights;
+
+	if (tlv)
+		return *tlv;
+
+	for (size_t i = tal_count(inflights); i > 0; i--) {
+		if (inflights[i - 1]->remote_tx_sigs
+		    && inflights[i - 1]->i_sent_sigs)
+			return inflights[i - 1]->remote_max_htlc_inflight;
+	}
+	if (tal_count(inflights))
+		return inflights[0]->remote_max_htlc_inflight;
+	return AMOUNT_MSAT(0);
+}
+
+/* Testing (--dev-splice-inflight-cap-pct, --dev-splice-rbf-inflight-cap-pct):
+ * the max_htlc_value_in_flight to set, pct percent of the capacity after a
+ * splice changing it by relative sats, or NULL.  Without one, an RBF
+ * attempt keeps the value of an earlier attempt. */
+static struct amount_msat *dev_splice_inflight_cap(const tal_t *ctx,
+						   const struct peer *peer,
+						   u32 pct,
+						   s64 relative)
+{
+	struct amount_msat *cap;
+	s64 capacity;
+
+	if (!pct)
+		return NULL;
+	capacity = (s64)peer->channel->funding_sats.satoshis + relative; /* Raw: dev */
+	if (capacity <= 0)
+		return NULL;
+	cap = tal(ctx, struct amount_msat);
+	cap->millisatoshis = (u64)capacity * 10 * pct; /* Raw: dev */
+	return cap;
 }
 
 static size_t last_inflight_index(const struct peer *peer)
@@ -4703,6 +4764,8 @@ static void splice_accepter(struct peer *peer, const u8 *inmsg)
 	enum peer_wire type;
 	struct tlv_tx_init_rbf_tlvs *init_rbf_tlvs;
 	struct tlv_tx_ack_rbf_tlvs *ack_rbf_tlvs;
+	struct tlv_splice_tlvs *splice_tlvs;
+	struct tlv_splice_ack_tlvs *splice_ack_tlvs;
 
 	if (peer->splicing)
 		peer_failed_warn(peer->pps, &peer->channel_id, "You can't start"
@@ -4729,12 +4792,13 @@ static void splice_accepter(struct peer *peer, const u8 *inmsg)
 	type = fromwire_peektype(inmsg);
 
 	if (type == WIRE_SPLICE) {
-		if (!fromwire_splice(inmsg,
+		if (!fromwire_splice(tmpctx, inmsg,
 				     &channel_id,
 				     &peer->splicing->opener_relative,
 				     &funding_feerate_perkw,
 				     &locktime,
-				     &peer->splicing->remote_funding_pubkey))
+				     &peer->splicing->remote_funding_pubkey,
+				     &splice_tlvs))
 			peer_failed_warn(peer->pps, &peer->channel_id,
 					 "Bad wire_splice %s",
 					 tal_hex(tmpctx, inmsg));
@@ -4765,7 +4829,14 @@ static void splice_accepter(struct peer *peer, const u8 *inmsg)
 					 "Can't tx_init_rbf because we have no"
 					 " pending splice");
 		peer->splicing->remote_funding_pubkey = last_inflight(peer)->remote_funding;
+		peer->splicing->remote_max_htlc_inflight
+			= splice_remote_inflight_cap(peer,
+				init_rbf_tlvs->max_htlc_value_in_flight);
 	}
+	if (type == WIRE_SPLICE)
+		peer->splicing->remote_max_htlc_inflight
+			= splice_remote_inflight_cap(peer,
+				splice_tlvs->max_htlc_value_in_flight);
 
 	if (!is_stfu_active(peer))
 		peer_failed_warn(peer->pps, &peer->channel_id,
@@ -4836,15 +4907,29 @@ static void splice_accepter(struct peer *peer, const u8 *inmsg)
 	peer->splicing->accepter_relative = peer->dev_splice_ack_contribution;
 
 	if (type == WIRE_SPLICE) {
+		/* Our own cap is the one we set at opening, the most there
+		 * is, so we set no max_htlc_value_in_flight unless testing. */
+		splice_ack_tlvs = tlv_splice_ack_tlvs_new(tmpctx);
+		splice_ack_tlvs->max_htlc_value_in_flight
+			= dev_splice_inflight_cap(splice_ack_tlvs, peer,
+						  peer->dev_splice_inflight_cap_pct,
+						  peer->splicing->opener_relative
+						  + peer->splicing->accepter_relative);
 		msg = towire_splice_ack(NULL,
 					&peer->channel_id,
 					peer->splicing->accepter_relative,
-					&peer->channel->funding_pubkey[LOCAL]);
+					&peer->channel->funding_pubkey[LOCAL],
+					splice_ack_tlvs);
 	} else if (type == WIRE_TX_INIT_RBF) {
 		ack_rbf_tlvs = tlv_tx_ack_rbf_tlvs_new(tmpctx);
 		ack_rbf_tlvs->funding_output_contribution = tal(ack_rbf_tlvs, s64);
 		*ack_rbf_tlvs->funding_output_contribution = peer->splicing->accepter_relative;
 		ack_rbf_tlvs->require_confirmed_inputs = NULL;
+		ack_rbf_tlvs->max_htlc_value_in_flight
+			= dev_splice_inflight_cap(ack_rbf_tlvs, peer,
+						  peer->dev_splice_rbf_inflight_cap_pct,
+						  peer->splicing->opener_relative
+						  + peer->splicing->accepter_relative);
 		msg = towire_tx_ack_rbf(NULL,
 					&peer->channel_id,
 					ack_rbf_tlvs);
@@ -4925,7 +5010,8 @@ static void splice_accepter(struct peer *peer, const u8 *inmsg)
 					   ictx->current_psbt,
 					   false,
 					   peer->splicing->force_sign_first,
-					   false);
+					   false,
+					   peer->splicing->remote_max_htlc_inflight);
 
 	master_wait_sync_reply(tmpctx, peer, take(msg),
 			       WIRE_CHANNELD_GOT_INFLIGHT);
@@ -4948,6 +5034,8 @@ static void splice_accepter(struct peer *peer, const u8 *inmsg)
 	new_inflight->i_sent_sigs = false;
 	new_inflight->remote_tx_sigs = false;
 	new_inflight->feerate = funding_feerate_perkw;
+	new_inflight->remote_max_htlc_inflight
+		= peer->splicing->remote_max_htlc_inflight;
 
 	update_hsmd_with_splice(peer, new_inflight);
 
@@ -4973,6 +5061,7 @@ static void splice_initiator(struct peer *peer, const u8 *inmsg)
 	u8 *scriptPubkey;
 	enum peer_wire type;
 	struct tlv_tx_ack_rbf_tlvs *ack_rbf_tlvs;
+	struct tlv_splice_ack_tlvs *splice_ack_tlvs;
 	struct amount_sat new_amount;
 	char *error;
 
@@ -4985,13 +5074,17 @@ static void splice_initiator(struct peer *peer, const u8 *inmsg)
 	type = fromwire_peektype(inmsg);
 
 	if (type == WIRE_SPLICE_ACK) {
-		if (!fromwire_splice_ack(inmsg,
+		if (!fromwire_splice_ack(tmpctx, inmsg,
 					 &channel_id,
 					 &peer->splicing->accepter_relative,
-					 &peer->splicing->remote_funding_pubkey))
+					 &peer->splicing->remote_funding_pubkey,
+					 &splice_ack_tlvs))
 			peer_failed_warn(peer->pps, &peer->channel_id,
 					 "Bad wire_splice_ack %s",
 					 tal_hex(tmpctx, inmsg));
+		peer->splicing->remote_max_htlc_inflight
+			= splice_remote_inflight_cap(peer,
+				splice_ack_tlvs->max_htlc_value_in_flight);
 	} else if (type == WIRE_TX_ACK_RBF) {
 		if (!fromwire_tx_ack_rbf(tmpctx,
 					 inmsg,
@@ -5013,6 +5106,9 @@ static void splice_initiator(struct peer *peer, const u8 *inmsg)
 					"Can't handle tx_ack_rbf because we"
 					" have no pending splice");
 		peer->splicing->remote_funding_pubkey = last_inflight(peer)->remote_funding;
+		peer->splicing->remote_max_htlc_inflight
+			= splice_remote_inflight_cap(peer,
+				ack_rbf_tlvs->max_htlc_value_in_flight);
 	}
 
 	if (!channel_id_eq(&channel_id, &peer->channel_id))
@@ -5241,7 +5337,8 @@ static void splice_initiator_user_finalized(struct peer *peer)
 					      ictx->current_psbt,
 					      true,
 					      peer->splicing->force_sign_first,
-					      false);
+					      false,
+					      peer->splicing->remote_max_htlc_inflight);
 
 	master_wait_sync_reply(tmpctx, peer, take(outmsg),
 			       WIRE_CHANNELD_GOT_INFLIGHT);
@@ -5263,6 +5360,8 @@ static void splice_initiator_user_finalized(struct peer *peer)
 	new_inflight->i_sent_sigs = false;
 	new_inflight->remote_tx_sigs = false;
 	new_inflight->feerate = peer->splicing->feerate_per_kw;
+	new_inflight->remote_max_htlc_inflight
+		= peer->splicing->remote_max_htlc_inflight;
 
 	audit_psbt(ictx->current_psbt, ictx->current_psbt);
 
@@ -5512,19 +5611,32 @@ static void handle_splice_stfu_success(struct peer *peer)
 {
 	u8 *msg;
 	struct tlv_tx_init_rbf_tlvs *init_rbf_tlvs;
+	struct tlv_splice_tlvs *splice_tlvs;
 	if (!last_inflight(peer)) {
+		/* No max_htlc_value_in_flight: ours is already the most,
+		 * unless testing. */
+		splice_tlvs = tlv_splice_tlvs_new(tmpctx);
+		splice_tlvs->max_htlc_value_in_flight
+			= dev_splice_inflight_cap(splice_tlvs, peer,
+						  peer->dev_splice_inflight_cap_pct,
+						  peer->splicing->opener_relative);
 		msg = towire_splice(tmpctx,
 				    &peer->channel_id,
 				    peer->splicing->opener_relative,
 				    peer->splicing->feerate_per_kw,
 				    peer->splicing->current_psbt->fallback_locktime,
-				    &peer->channel->funding_pubkey[LOCAL]);
+				    &peer->channel->funding_pubkey[LOCAL],
+				    splice_tlvs);
 	}
 	else { /* RBF attempt */
 		init_rbf_tlvs = tlv_tx_init_rbf_tlvs_new(tmpctx);
 		init_rbf_tlvs->funding_output_contribution = tal(init_rbf_tlvs, s64);
 		*init_rbf_tlvs->funding_output_contribution = peer->splicing->opener_relative;
 		init_rbf_tlvs->require_confirmed_inputs = NULL;
+		init_rbf_tlvs->max_htlc_value_in_flight
+			= dev_splice_inflight_cap(init_rbf_tlvs, peer,
+						  peer->dev_splice_rbf_inflight_cap_pct,
+						  peer->splicing->opener_relative);
 
 		msg = towire_tx_init_rbf(tmpctx,
 					 &peer->channel_id,
@@ -6344,11 +6456,48 @@ static bool capture_premature_msg(const u8 ***shit_lnd_says, const u8 *msg)
 	return true;
 }
 
+/* lightning-blake2b/bolts#20, at the channel_reestablish exchange: if the
+ * peer's my_current_funding_locked is missing, or names neither our current
+ * funding (the last splice that locked) nor a pending splice, it lost its
+ * record of a lock and we use ours in its place.  Until the next exchange
+ * our offered HTLCs then keep within the cap it would take from the
+ * transaction it named, computed without the highest cap used at an earlier
+ * exchange.  We don't keep the caps of older splices, so we use the
+ * opening one, which is never more.  HTLCs we send again are not checked
+ * (channel_force_htlcs()), as the spec allows. */
+static bool substitute_funding_locked(struct peer *peer,
+				      const struct tlv_channel_reestablish_tlvs *recv_tlvs)
+{
+	const struct bitcoin_txid *named;
+	struct amount_msat *cap = &peer->channel->config[REMOTE].max_htlc_value_in_flight;
+
+	if (recv_tlvs && recv_tlvs->my_current_funding_locked) {
+		named = &recv_tlvs->my_current_funding_locked->my_current_funding_locked_txid;
+		if (bitcoin_txid_eq(named, &peer->channel->funding.txid))
+			return false;
+		for (size_t i = 0; i < tal_count(peer->splice_state->inflights); i++) {
+			if (bitcoin_txid_eq(named,
+					    &peer->splice_state->inflights[i]->outpoint.txid))
+				return false;
+		}
+	}
+
+	if (amount_msat_greater(*cap, peer->inflight_cap_opening)) {
+		status_info("Peer's my_current_funding_locked doesn't name our"
+			    " last splice_locked: our HTLCs keep to %s on this"
+			    " connection",
+			    fmt_amount_msat(tmpctx, peer->inflight_cap_opening));
+		*cap = peer->inflight_cap_opening;
+	}
+	return true;
+}
+
 static void peer_reconnect(struct peer *peer,
 			   const struct secret *last_remote_per_commit_secret)
 {
 	struct channel_id channel_id;
 	bool announcement_sigs_requested;
+	bool substituted;
 	/* Note: BOLT #2 uses these names! */
 	u64 next_commitment_number, next_revocation_number;
 	bool retransmit_revoke_and_ack, retransmit_commitment_signed;
@@ -6490,6 +6639,16 @@ static void peer_reconnect(struct peer *peer,
 				send_tlvs->my_current_funding_locked->my_current_funding_locked_txid = peer->channel->funding.txid;
 			}
 			send_tlvs->my_current_funding_locked->retransmit_flags |= 1;
+		}
+
+		/* Lets tests play a peer that lost its record of the last
+		 * lock, naming a transaction we don't know. */
+		if (peer->developer
+		    && getenv("CLN_DEV_UNKNOWN_FUNDING_LOCKED")) {
+			if (!send_tlvs->my_current_funding_locked)
+				send_tlvs->my_current_funding_locked = talz(send_tlvs, struct tlv_channel_reestablish_tlvs_my_current_funding_locked);
+			memset(&send_tlvs->my_current_funding_locked->my_current_funding_locked_txid,
+			       0x5a, sizeof(struct bitcoin_txid));
 		}
 	}
 
@@ -6708,6 +6867,8 @@ static void peer_reconnect(struct peer *peer,
 		peer_write(peer->pps, take(msg));
 	}
 
+	substituted = substitute_funding_locked(peer, recv_tlvs);
+
 	/* BOLT-??? #2
 	 * A receiving node:
 	 *   - if splice transactions are pending and `my_current_funding_locked` matches one of
@@ -6894,7 +7055,10 @@ static void peer_reconnect(struct peer *peer,
 	tal_free(send_tlvs);
 
 	/* We've reestablished! */
-	wire_sync_write(MASTER_FD, take(towire_channeld_reestablished(NULL, announcement_sigs_requested)));
+	wire_sync_write(MASTER_FD,
+			take(towire_channeld_reestablished(NULL,
+							   announcement_sigs_requested,
+							   substituted)));
 
 	/* Corner case: we didn't send shutdown before because update_add_htlc
 	 * pending, but now they're cleared by restart, and we're actually
@@ -7576,6 +7740,7 @@ static void init_channel(struct peer *peer)
 				    &conf[LOCAL], &conf[REMOTE],
 				    &earlier_reserves,
 				    &earlier_reserves_floor,
+				    &peer->inflight_cap_opening,
 				    &fee_states,
 				    &peer->feerate_splice,
 				    &peer->feerate_min,
@@ -7628,7 +7793,9 @@ static void init_channel(struct peer *peer)
 				    &peer->dev_splice_warn_instead_of_sigs,
 				    &peer->dev_delay_confirmed_stfu,
 				    &peer->dev_shutdown_during_splice,
-				    &peer->dev_splice_ack_contribution)) {
+				    &peer->dev_splice_ack_contribution,
+				    &peer->dev_splice_inflight_cap_pct,
+				    &peer->dev_splice_rbf_inflight_cap_pct)) {
 		master_badmsg(WIRE_CHANNELD_INIT, msg);
 	}
 
