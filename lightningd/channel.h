@@ -1014,6 +1014,10 @@ bool channel_end_reserve_leniency(struct channel *channel);
 /* lightning-blake2b/bolts#20.  The peer's max_htlc_value_in_flight at
  * channel opening. */
 struct amount_msat channel_inflight_cap_opening(const struct channel *channel);
+/* Lower htlc_maximum_msat to newmax (say after a splice-out), keeping
+ * track of whether it still follows the sending cap. */
+void channel_htlcmax_lower(struct channel *channel, struct amount_msat newmax);
+
 
 /* Our sending cap: the most our offered HTLCs may total, as taken at the
  * last channel_reestablish exchange, which holds while the peer is

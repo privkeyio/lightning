@@ -596,13 +596,84 @@ struct amount_msat channel_inflight_cap_start(struct channel *channel,
 	return channel->inflight_cap_conn;
 }
 
+/* For a channel whose peer cap a splice raised, htlc_maximum_msat keeps
+ * to the sending cap (BOLT #7 bounds it by the sending cap when the
+ * channel_update is created).  It follows the cap:
+ * - to the operator's setchannel value, if any, as far as the cap allows;
+ * - otherwise only while it is still the value we last set to follow it,
+ *   or, before we ever set one, the opening cap (the default at opening
+ *   for a peer like Lightning Fork, whose cap is capacity minus reserve).
+ * Any other value, such as one setchannel set before htlcmax_user existed,
+ * is only lowered to what the channel can send, and we don't take it as
+ * ours, so it doesn't follow the cap back up past the operator's value.
+ * Returns true if it rose: a fall alone sends no channel_update, so a peer
+ * that toggles option_splice_inflight_cap causes no churn, but the next
+ * channel_update we send carries it. */
+static bool inflight_cap_htlcmax(struct channel *channel, bool *save)
+{
+	struct lightningd *ld = channel->peer->ld;
+	struct amount_msat possible, newmax, old = channel->htlc_maximum_msat;
+	bool follow = false;
+
+	if (!channel->inflight_cap_opening)
+		return false;
+
+	possible = htlc_max_possible_send(channel);
+	if (channel->htlcmax_user) {
+		newmax = *channel->htlcmax_user;
+	} else {
+		if (channel->inflight_cap_htlcmax)
+			follow = amount_msat_eq(old, *channel->inflight_cap_htlcmax);
+		else
+			follow = amount_msat_eq(old, *channel->inflight_cap_opening);
+		newmax = follow ? ld->config.htlc_maximum_msat : old;
+	}
+	if (amount_msat_greater(newmax, possible))
+		newmax = possible;
+
+	if (amount_msat_eq(newmax, old))
+		return false;
+
+	log_info(channel->log,
+		 "splice in-flight cap: htlc_maximum_msat %s -> %s",
+		 fmt_amount_msat(tmpctx, old), fmt_amount_msat(tmpctx, newmax));
+	channel->htlc_maximum_msat = newmax;
+	if (follow) {
+		tal_free(channel->inflight_cap_htlcmax);
+		channel->inflight_cap_htlcmax
+			= tal_dup(channel, struct amount_msat, &newmax);
+	}
+	*save = true;
+	return amount_msat_greater(newmax, old);
+}
+
+void channel_htlcmax_lower(struct channel *channel, struct amount_msat newmax)
+{
+	struct amount_msat old = channel->htlc_maximum_msat;
+
+	/* If it was the value we set to follow the sending cap
+	 * (lightning-blake2b/bolts#20), or the opening cap before we set one,
+	 * the lowered value is ours too, so a later splice-in brings it back
+	 * up.  An operator's setchannel value is kept in htlcmax_user, and
+	 * any other value isn't taken as ours. */
+	if (channel->inflight_cap_htlcmax) {
+		if (amount_msat_eq(old, *channel->inflight_cap_htlcmax))
+			*channel->inflight_cap_htlcmax = newmax;
+	} else if (channel->inflight_cap_opening && !channel->htlcmax_user
+		   && amount_msat_eq(old, *channel->inflight_cap_opening)) {
+		channel->inflight_cap_htlcmax
+			= tal_dup(channel, struct amount_msat, &newmax);
+	}
+	channel->htlc_maximum_msat = newmax;
+}
+
 bool channel_inflight_cap_reestablished(struct channel *channel,
 					bool substituted)
 {
 	struct lightningd *ld = channel->peer->ld;
 	struct channel_config *theirs = &channel->channel_info.their_config;
 	struct amount_msat opening = channel_inflight_cap_opening(channel);
-	bool save = false;
+	bool save = false, raised;
 
 	if (amount_msat_is_zero(channel->inflight_cap_conn))
 		return false;
@@ -659,9 +730,10 @@ bool channel_inflight_cap_reestablished(struct channel *channel,
 		}
 	}
 
+	raised = inflight_cap_htlcmax(channel, &save);
 	if (save)
 		wallet_channel_save(ld->wallet, channel);
-	return false;
+	return raised;
 }
 
 void channel_inflight_cap_disconnect(struct channel *channel)
