@@ -1482,6 +1482,33 @@ static void peer_got_shutdown(struct channel *channel, const u8 *msg)
 	wallet_channel_save(ld->wallet, channel);
 }
 
+/* Testing (--dev-splice-inflight-cap-pct): we set that percent of each
+ * splice's capacity as our max_htlc_value_in_flight, so at each exchange
+ * we take as much from the peer, while we set option_splice_inflight_cap
+ * (lightning-blake2b/bolts#20).  channeld applies it from its next start:
+ * the peer offers more only one exchange later.  It never falls. */
+static void dev_raise_own_inflight_cap(struct channel *channel)
+{
+	struct lightningd *ld = channel->peer->ld;
+	struct amount_msat ours;
+
+	if (!ld->dev_splice_inflight_cap_pct
+	    || !feature_offered(ld->our_features->bits[INIT_FEATURE],
+				OPT_SPLICE_INFLIGHT_CAP)
+	    || !amount_sat_to_msat(&ours, channel->funding_sats))
+		return;
+	ours.millisatoshis = ours.millisatoshis / 100 /* Raw: dev */
+		* ld->dev_splice_inflight_cap_pct;
+	if (!amount_msat_greater(ours,
+				 channel->our_config.max_htlc_value_in_flight))
+		return;
+
+	log_info(channel->log, "splice in-flight cap: ours rises to %s",
+		 fmt_amount_msat(tmpctx, ours));
+	channel->our_config.max_htlc_value_in_flight = ours;
+	wallet_channel_save(ld->wallet, channel);
+}
+
 static void peer_channeld_reestablished(struct channel *channel, const u8* msg)
 {
 	bool announcement_sigs_requested, substituted, raised;
@@ -1490,6 +1517,9 @@ static void peer_channeld_reestablished(struct channel *channel, const u8* msg)
 		channel_internal_error(channel,
 				       "bad channeld_reestablished %s",
 				       tal_hex(channel, msg));
+
+	if (channel->peer->ld->developer)
+		dev_raise_own_inflight_cap(channel);
 
 	/* First, so a channel_update made below keeps to the sending cap */
 	raised = channel_inflight_cap_reestablished(channel, substituted);
@@ -2156,7 +2186,9 @@ bool peer_start_channeld(struct channel *channel,
 				       ld->dev_splice_warn_instead_of_sigs,
 				       ld->dev_delay_confirmed_stfu,
 				       ld->dev_shutdown_during_splice,
-				       ld->dev_splice_ack_contribution);
+				       ld->dev_splice_ack_contribution,
+				       ld->dev_splice_inflight_cap_pct,
+				       ld->dev_splice_rbf_inflight_cap_pct);
 
 	/* We don't expect a response: we are triggered by funding_depth_cb. */
 	subd_send_msg(channel->owner, take(initmsg));

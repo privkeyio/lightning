@@ -1091,6 +1091,7 @@ static struct channel *handle_init(struct info *info, const u8 *init_msg)
 	u32 dev_delay_confirmed_stfu;
 	bool dev_shutdown_during_splice;
 	u64 dev_splice_ack_contribution;
+	u32 dev_splice_inflight_cap_pct, dev_splice_rbf_inflight_cap_pct;
 	struct channel *channel;
 	const u8 *wscript;
 	char *err_reason;
@@ -1164,7 +1165,9 @@ static struct channel *handle_init(struct info *info, const u8 *init_msg)
 				    &dev_splice_warn_instead_of_sigs,
 				    &dev_delay_confirmed_stfu,
 				    &dev_shutdown_during_splice,
-				    &dev_splice_ack_contribution))
+				    &dev_splice_ack_contribution,
+				    &dev_splice_inflight_cap_pct,
+				    &dev_splice_rbf_inflight_cap_pct))
 		abort();
 
 	status_debug("Parsed init...");
