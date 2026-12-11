@@ -597,6 +597,42 @@ def test_splice_out(node_factory, bitcoind):
 @pytest.mark.openchannel('v1')
 @pytest.mark.openchannel('v2')
 @unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+def test_splice_out_lowers_htlc_maximum(node_factory, bitcoind):
+    """A splice-out below htlc_maximum_msat must lower it to what the
+    channel can send, or peers refuse the channel_update."""
+    l1, l2, l3 = node_factory.line_graph(3, fundamount=1000000, wait_for_announce=True)
+
+    chan_id = l1.get_channel_id(l2)
+    before = only_one(l1.rpc.listpeerchannels(l2.info['id'])['channels'])['maximum_htlc_out_msat']
+
+    funds_result = l1.rpc.addpsbtoutput(600000)
+    result = l1.rpc.splice_init(chan_id, -605801, funds_result['psbt'])
+    result = l1.rpc.splice_update(chan_id, result['psbt'])
+    assert(result['commitments_secured'] is False)
+    result = l1.rpc.splice_update(chan_id, result['psbt'])
+    assert(result['commitments_secured'] is True)
+    result = l1.rpc.splice_signed(chan_id, result['psbt'])
+
+    l2.daemon.wait_for_log(r'CHANNELD_NORMAL to CHANNELD_AWAITING_SPLICE')
+    l1.daemon.wait_for_log(r'CHANNELD_NORMAL to CHANNELD_AWAITING_SPLICE')
+    bitcoind.generate_block(6, wait_for_mempool=result['txid'])
+    l2.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
+    l1.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
+
+    chan = only_one(l1.rpc.listpeerchannels(l2.info['id'])['channels'])
+    assert before > chan['total_msat']
+    assert chan['maximum_htlc_out_msat'] <= chan['total_msat']
+
+    scid = chan['short_channel_id']
+    wait_for(lambda: len(l3.rpc.listchannels(short_channel_id=scid)['channels']) == 2)
+    update = only_one([c for c in l3.rpc.listchannels(short_channel_id=scid)['channels']
+                       if c['source'] == l1.info['id']])
+    assert update['htlc_maximum_msat'] <= update['amount_msat']
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
 def test_invalid_splice(node_factory, bitcoind):
     # Here we do a splice but underfund it purposefully
     l1, l2 = node_factory.line_graph(2, fundamount=1000000, wait_for_announce=True, opts={'may_reconnect': True,
