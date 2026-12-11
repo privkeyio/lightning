@@ -621,13 +621,14 @@ def test_splice_out_lowers_htlc_maximum(node_factory, bitcoind):
 
     chan = only_one(l1.rpc.listpeerchannels(l2.info['id'])['channels'])
     assert before > chan['total_msat']
-    assert chan['maximum_htlc_out_msat'] <= chan['total_msat']
+    expected = chan['total_msat'] - chan['their_reserve_msat']
+    assert chan['maximum_htlc_out_msat'] == expected
 
     scid = chan['short_channel_id']
     wait_for(lambda: len(l3.rpc.listchannels(short_channel_id=scid)['channels']) == 2)
     update = only_one([c for c in l3.rpc.listchannels(short_channel_id=scid)['channels']
                        if c['source'] == l1.info['id']])
-    assert update['htlc_maximum_msat'] <= update['amount_msat']
+    assert update['htlc_maximum_msat'] == expected
 
 
 @pytest.mark.openchannel('v1')
