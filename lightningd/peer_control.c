@@ -2539,6 +2539,17 @@ void update_channel_from_inflight(struct lightningd *ld,
 			       &channel->channel_info.their_config,
 			       inflight->funding->total_funds);
 
+	/* BOLT #7:
+	 * - MUST set `htlc_maximum_msat` to the maximum value it will send
+	 *   through this channel for a single HTLC.
+	 *   - MUST set this to less than or equal to the channel capacity.
+	 */
+	/* A splice-out can leave it above what the channel can now send, and
+	 * peers refuse that channel_update. */
+	if (amount_msat_greater(channel->htlc_maximum_msat,
+				htlc_max_possible_send(channel)))
+		channel->htlc_maximum_msat = htlc_max_possible_send(channel);
+
 	wallet_channel_save(ld->wallet, channel);
 }
 
