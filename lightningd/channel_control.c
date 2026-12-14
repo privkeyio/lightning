@@ -436,11 +436,14 @@ static void handle_splice_confirmed_init(struct lightningd *ld,
 	}
 
 	if (psbt->version != cc->user_psbt_ver
-	     && !psbt_set_version(psbt, cc->user_psbt_ver))
+	     && !psbt_set_version(psbt, cc->user_psbt_ver)) {
 		channel_internal_error(channel, "Splice failed to convert from"
 				       " internal version "PRIu32" to user"
 				       " version "PRIu32, psbt->version,
 				       cc->user_psbt_ver);
+		/* That failed the command, and freed it */
+		return;
+	}
 
 	struct json_stream *response = json_stream_success(cc->cmd);
 	json_add_string(response, "psbt", fmt_wally_psbt(tmpctx, psbt));
@@ -477,11 +480,14 @@ static void handle_splice_confirmed_update(struct lightningd *ld,
 	}
 
 	if (psbt->version != cc->user_psbt_ver
-	     && !psbt_set_version(psbt, cc->user_psbt_ver))
+	     && !psbt_set_version(psbt, cc->user_psbt_ver)) {
 		channel_internal_error(channel, "Splice failed to convert from"
 				       " internal version "PRIu32" to user"
 				       " version "PRIu32, psbt->version,
 				       cc->user_psbt_ver);
+		/* That failed the command, and freed it */
+		return;
+	}
 
 	struct json_stream *response = json_stream_success(cc->cmd);
 	json_add_string(response, "psbt", fmt_wally_psbt(tmpctx, psbt));
