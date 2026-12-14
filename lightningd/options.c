@@ -968,6 +968,10 @@ static void dev_register_opts(struct lightningd *ld)
 		     opt_set_bool,
 		     &ld->dev_splice_sign_second,
 		     "Never send splice tx_signatures first");
+	clnopt_noarg("--dev-splice-sign-first", OPT_DEV,
+		     opt_set_bool,
+		     &ld->dev_splice_sign_first,
+		     "Always send splice tx_signatures first");
 	clnopt_noarg("--dev-allow-shutdown-destination-change", OPT_DEV,
 		     opt_set_bool,
 		     &ld->dev_allow_shutdown_destination_change,

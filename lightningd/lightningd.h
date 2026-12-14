@@ -419,6 +419,10 @@ struct lightningd {
 	 * before signing can be tested. */
 	bool dev_splice_sign_second;
 
+	/* Always send splice tx_signatures first, as when the peer adds
+	 * more than us, so our wait for theirs can be tested. */
+	bool dev_splice_sign_first;
+
 	/* Allow changing of shutdown output point even if dangerous */
 	bool dev_allow_shutdown_destination_change;
 
