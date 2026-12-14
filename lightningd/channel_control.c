@@ -1357,6 +1357,12 @@ static void handle_peer_splice_locked(struct channel *channel, const u8 *msg)
 		channel_record_open(channel, locked_blockheight, true);
 	else
 		lockin_complete(channel, CHANNELD_AWAITING_SPLICE);
+
+	/* channeld waits for this before it reads anything else from the
+	 * peer. */
+	if (channel->owner)
+		subd_send_msg(channel->owner,
+			      take(towire_channeld_got_splice_locked_reply(NULL)));
 }
 
 /* We were informed by channeld that channel is ready (reached mindepth) */
@@ -1817,6 +1823,7 @@ static unsigned channel_msg(struct subd *sd, const u8 *msg, const int *fds)
 	case WIRE_CHANNELD_FAIL_HTLC:
 	case WIRE_CHANNELD_GOT_COMMITSIG_REPLY:
 	case WIRE_CHANNELD_GOT_REVOKE_REPLY:
+	case WIRE_CHANNELD_GOT_SPLICE_LOCKED_REPLY:
 	case WIRE_CHANNELD_SENDING_COMMITSIG_REPLY:
 	case WIRE_CHANNELD_SEND_SHUTDOWN:
 	case WIRE_CHANNELD_DEV_REENABLE_COMMIT:
