@@ -1151,6 +1151,19 @@ static void maybe_send_shutdown(struct peer *peer)
 	billboard_update(peer);
 }
 
+/* Under BOLT 2, neither `splice_init` after `shutdown`, nor `shutdown` while
+ * a splice isn't locked, is allowed.  So a channel stops splicing once
+ * either side has sent `shutdown`, or once lightningd has asked us to send
+ * one: otherwise that shutdown would have to wait for a splice that may
+ * never lock.  A shutdown already waiting for a signed splice to lock
+ * (shutdown_held()) still lets that splice be replaced by RBF. */
+static bool channel_closing(const struct peer *peer)
+{
+	if (peer->shutdown_sent[LOCAL] || peer->shutdown_sent[REMOTE])
+		return true;
+	return peer->send_shutdown && !shutdown_held(peer);
+}
+
 static void send_shutdown_complete(struct peer *peer)
 {
 	/* Now we can tell master shutdown is complete. */
@@ -4779,6 +4792,17 @@ static void splice_accepter(struct peer *peer, const u8 *inmsg)
 		peer_failed_warn(peer->pps, &peer->channel_id,
 				 "Can't splice while shutting down");
 
+	/* Nor once we are going to send ours, unless it is waiting for a
+	 * signed splice to lock (see channel_closing()).  BOLT 2 says to
+	 * refuse with `tx_abort` when the peer hasn't sent `shutdown`, but we
+	 * warn and reconnect here too: after a tx_abort, channeld restarts on
+	 * the same connection, and the new one can't tell whether our
+	 * `shutdown` went out, so it could send it twice or never;
+	 * reestablish retransmits it, as BOLT 2 says. */
+	if (channel_closing(peer))
+		peer_failed_warn(peer->pps, &peer->channel_id,
+				 "Splice refused: the channel is closing");
+
 	peer->splicing = splicing_new(peer);
 
 	ictx = new_interactivetx_context(tmpctx, our_role,
@@ -5579,6 +5603,9 @@ static void handle_splice_stfu_success(struct peer *peer)
 {
 	u8 *msg;
 	struct tlv_tx_init_rbf_tlvs *init_rbf_tlvs;
+
+	/* A close asked for while we waited for quiescence was handled in
+	 * maybe_send_stfu(). */
 	if (!last_inflight(peer)) {
 		msg = towire_splice(tmpctx,
 				    &peer->channel_id,
@@ -5624,6 +5651,14 @@ static void handle_splice_init(struct peer *peer, const u8 *inmsg)
 		msg = towire_channeld_splice_state_error(NULL, "Can't start two"
 							 " splices on the same"
 							 " channel at once.");
+		wire_sync_write(MASTER_FD, take(msg));
+		return;
+	}
+
+	if (channel_closing(peer)) {
+		msg = towire_channeld_splice_state_error(NULL, "Can't splice"
+							 " a channel that is"
+							 " closing.");
 		wire_sync_write(MASTER_FD, take(msg));
 		return;
 	}
