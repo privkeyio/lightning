@@ -230,6 +230,9 @@ static struct lightningd *new_lightningd(const tal_t *ctx)
 	/*~ We keep a map of closed channels.  Mainly so we can respond to peers
 	 * who talk to us about long-closed channels. */
 	ld->closed_channels = new_htable(ld, closed_channel_map);
+	ld->independent_secrets_prunes = NULL;
+	ld->independent_secrets_prune_timer = NULL;
+	ld->dev_independent_secrets_prune_batch = 10000;
 
 	/*~ We have a multi-entry log-book infrastructure: we define a 16MB log
 	 * book to hold all the entries in a circular buffer, and multiple

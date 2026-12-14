@@ -6,6 +6,7 @@
 #include <common/fee_states.h>
 #include <common/json_command.h>
 #include <common/randbytes.h>
+#include <common/timeout.h>
 #include <common/wire_error.h>
 #include <hsmd/hsmd_wiregen.h>
 #include <lightningd/channel.h>
@@ -101,8 +102,17 @@ void delete_channel(struct channel *channel STEALS,
 		/* Never open at all, not ours. */
 		if (completely_eliminate)
 			wallet_channel_delete(ld->wallet, channel);
-		else
+		else {
 			wallet_load_one_closed_channel(ld->wallet, ld->closed_channels, channel->dbid);
+			/* Nothing can spend the funding output any more, so
+			 * no revoked commitment can turn up: keep only the
+			 * last secret, which channel_reestablish still
+			 * needs. */
+			if (channel->their_secrets_in_db
+			    && channel->their_secrets_received > 1)
+				independent_secrets_prune(ld, channel->dbid,
+							  channel->their_secrets_received - 1);
+		}
 	}
 
 	/* Tell the hsm to forget the channel, needs to be after it's
@@ -284,6 +294,16 @@ u64 channel_their_revocations(const struct channel *channel)
 	return revocations_received(&channel->their_shachain.chain);
 }
 
+u64 channel_their_stored_secrets(const struct channel *channel)
+{
+	if (!channel->their_secrets_in_db)
+		return 0;
+	/* The shachain stopped taking them at the first which didn't fit,
+	 * and the db has every one from there on, without gaps. */
+	return channel->their_secrets_received
+		- revocations_received(&channel->their_shachain.chain);
+}
+
 bool channel_their_last_secret(const struct channel *channel,
 			       struct secret *secret)
 {
@@ -306,6 +326,128 @@ bool channel_their_last_secret(const struct channel *channel,
 	}
 	return shachain_get_secret(&channel->their_shachain.chain, num - 1,
 				   secret);
+}
+
+bool channel_add_their_secret(struct channel *channel, u64 revokenum,
+			      const struct secret *secret)
+{
+	struct wallet *w = channel->peer->ld->wallet;
+
+	/* The shachain takes it if it is consistent with the secrets before
+	 * it, as it always is from a peer which uses one. */
+	if (!channel->their_secrets_in_db
+	    && wallet_shachain_add_hash(w, &channel->their_shachain,
+					shachain_index(revokenum), secret))
+		return true;
+
+	if (!channel_has(channel, OPT_INDEPENDENT_SECRETS))
+		return false;
+
+	/* lightning-blake2b/bolts#17, BOLT 3:
+	 *   - MAY store per-commitment secrets in the compact representation of
+	 *     [Efficient Per-commitment Secret Storage](#efficient-per-commitment-secret-storage),
+	 *     for as long as each one it receives can be inserted into it:
+	 *     - otherwise, MUST store that secret, and every later one,
+	 *       individually, together with the number of the commitment
+	 *       transaction it revokes.
+	 */
+	if (!channel->their_secrets_in_db)
+		log_info(channel->log,
+			 "Per-commitment secret %"PRIu64" doesn't fit"
+			 " a shachain: storing it, and every later one,"
+			 " individually", revokenum);
+	/* The same db transaction as the rest of the revocation. */
+	wallet_revocation_secret_add(w, channel->dbid, revokenum, secret);
+	channel->their_secrets_in_db = true;
+	channel->their_secrets_received = revokenum + 1;
+	channel->their_last_secret = *secret;
+	return true;
+}
+
+bool channel_their_secret_in_db(const struct channel *channel, u64 commitnum)
+{
+	/* The shachain holds them up to the first which didn't fit, and the
+	 * db every one from there on, without gaps. */
+	return channel->their_secrets_in_db
+		&& commitnum >= revocations_received(&channel->their_shachain.chain)
+		&& commitnum < channel->their_secrets_received;
+}
+
+bool channel_their_secret(const struct channel *channel, u64 commitnum,
+			  struct secret *secret)
+{
+	if (commitnum < revocations_received(&channel->their_shachain.chain))
+		return shachain_get_secret(&channel->their_shachain.chain,
+					   commitnum, secret);
+	if (!channel_their_secret_in_db(channel, commitnum))
+		return false;
+	return wallet_revocation_secret_get(channel->peer->ld->wallet,
+					    channel->dbid, commitnum, secret);
+}
+
+/* A closed channel whose stored secrets we are deleting, but the last. */
+struct independent_secrets_prune {
+	u64 dbid;
+	u64 keep;
+};
+
+/* A channel can store over a million secrets, and deleting them all in one
+ * statement could hold up lightningd and the db for a while, so we delete a
+ * batch at a time, each in its own transaction. */
+static void independent_secrets_prune_batch(struct lightningd *ld)
+{
+	struct independent_secrets_prune p = ld->independent_secrets_prunes[0];
+	u64 deleted;
+
+	ld->independent_secrets_prune_timer = NULL;
+	if (!wallet_revocation_secrets_prune(ld->wallet, p.dbid, p.keep,
+					     ld->dev_independent_secrets_prune_batch,
+					     &deleted))
+		tal_arr_remove(&ld->independent_secrets_prunes, 0);
+	if (deleted)
+		log_debug(ld->log, "Pruned %"PRIu64" stored per-commitment"
+			  " secrets of closed channel %"PRIu64,
+			  deleted, p.dbid);
+
+	if (tal_count(ld->independent_secrets_prunes) != 0)
+		ld->independent_secrets_prune_timer
+			= new_reltimer(ld->timers, ld, time_from_msec(10),
+				       independent_secrets_prune_batch, ld);
+}
+
+void independent_secrets_prune(struct lightningd *ld, u64 dbid, u64 keep)
+{
+	struct independent_secrets_prune p = { .dbid = dbid, .keep = keep };
+
+	if (!ld->independent_secrets_prunes)
+		ld->independent_secrets_prunes
+			= tal_arr(ld, struct independent_secrets_prune, 0);
+	tal_arr_expand(&ld->independent_secrets_prunes, p);
+	if (!ld->independent_secrets_prune_timer)
+		ld->independent_secrets_prune_timer
+			= new_reltimer(ld->timers, ld, time_from_sec(0),
+				       independent_secrets_prune_batch, ld);
+}
+
+void independent_secrets_prune_closed(struct lightningd *ld)
+{
+	struct closed_channel_map_iter it;
+	struct closed_channel *cc;
+	u64 deleted;
+
+	for (cc = closed_channel_map_first(ld->closed_channels, &it);
+	     cc;
+	     cc = closed_channel_map_next(ld->closed_channels, &it)) {
+		if (!cc->their_secrets_in_db || cc->their_secrets_received < 2)
+			continue;
+		/* Only if a restart interrupted its pruning (a max of 0
+		 * deletes none, just tells us). */
+		if (wallet_revocation_secrets_prune(ld->wallet, cc->dbid,
+						    cc->their_secrets_received - 1,
+						    0, &deleted))
+			independent_secrets_prune(ld, cc->dbid,
+						  cc->their_secrets_received - 1);
+	}
 }
 
 static void chanmap_remove(struct lightningd *ld,
