@@ -1078,4 +1078,9 @@ const char *independent_secrets_unnegotiated(const struct lightningd *ld,
 					     const struct peer *peer,
 					     const struct channel_type *ctype);
 
+/* Why --dev-independent-secrets-sender won't open or accept a channel of this
+ * type, or NULL if it will. */
+const char *dev_independent_secrets_refused(const struct lightningd *ld,
+					    const struct channel_type *ctype);
+
 #endif /* LIGHTNING_LIGHTNINGD_CHANNEL_H */
