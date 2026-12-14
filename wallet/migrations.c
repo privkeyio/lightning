@@ -1199,6 +1199,18 @@ static const struct db_migration dbmigrations[] = {
 	 ")"), NULL,
      /* Make sure no open channel uses it, then drop the table. */
      NULL, revert_channel_revocation_secrets},
+    /* Where the backstop's 10% counts from on an option_independent_secrets
+     * channel, kept across a restart: how many of the peer's secrets it
+     * stored when we started a mutual close at max-independent-secrets, or,
+     * until then (a lease, a pending splice), when it first reached it. */
+    {SQL("ALTER TABLE channels ADD independent_secrets_close_at BIGINT DEFAULT 0;"), NULL,
+     SQL("ALTER TABLE channels DROP COLUMN independent_secrets_close_at"), NULL},
+    /* When we started a mutual close at max-independent-secrets on an
+     * option_independent_secrets channel, in seconds since the epoch, or 0
+     * if we haven't: a restart re-arms that close's timeout, and no
+     * other. */
+    {SQL("ALTER TABLE channels ADD independent_secrets_close_started BIGINT DEFAULT 0;"), NULL,
+     SQL("ALTER TABLE channels DROP COLUMN independent_secrets_close_started"), NULL},
 };
 
 const struct db_migration *get_db_migrations(size_t *num)

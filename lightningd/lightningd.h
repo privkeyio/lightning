@@ -11,6 +11,10 @@
 #include <sys/stat.h>
 #include <wallet/wallet.h>
 
+/* The default max_independent_secrets, and the lowest limit BOLT 3
+ * recommends. */
+#define INDEPENDENT_SECRETS_DEFAULT_MAX 1000000
+
 struct amount_msat;
 
 /* Various adjustable things. */
@@ -445,6 +449,14 @@ struct lightningd {
 	bool dev_hsmd_independent_secrets_sender;
 	/* ...even on channels without the add-on, to show they fail. */
 	bool dev_independent_secrets_any_channel;
+
+	/* On an option_independent_secrets channel, how many of the peer's
+	 * secrets we store one by one before we close it (0: no limit;
+	 * INDEPENDENT_SECRETS_DEFAULT_MAX by default). */
+	u64 max_independent_secrets;
+	/* How long the mutual close we start at that limit may take before
+	 * we close the channel unilaterally, in seconds. */
+	u32 dev_independent_secrets_close_timeout;
 
 	/* Tell connectd not to talk after handshake */
 	bool dev_handshake_no_reply;

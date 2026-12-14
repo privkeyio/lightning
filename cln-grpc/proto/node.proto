@@ -3239,6 +3239,7 @@ message ListconfigsConfigs {
 	optional ListconfigsConfigsCurrencyratedisablesource currencyrate_disable_source = 75;
 	optional ListconfigsConfigsSplicesigswait splice_sigs_wait = 76;
 	optional ListconfigsConfigsIndependentsecrets independent_secrets = 77;
+	optional ListconfigsConfigsMaxindependentsecrets max_independent_secrets = 78;
 }
 
 message ListconfigsConfigsAddr {
@@ -3508,6 +3509,11 @@ message ListconfigsConfigsMaxconcurrenthtlcs {
 message ListconfigsConfigsMaxdusthtlcexposuremsat {
 	Amount value_msat = 1;
 	string source = 2;
+}
+
+message ListconfigsConfigsMaxindependentsecrets {
+	string source = 1;
+	uint64 value_int = 2;
 }
 
 message ListconfigsConfigsMincapacitysat {

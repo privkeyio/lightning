@@ -490,6 +490,34 @@ lessen the odds of a disconnect due to feerate disagreement (default 5).
   Number of HTLCs one channel can handle concurrently in each direction.
 Should be between 1 and 483 (default 30).
 
+* **max-independent-secrets**=*INTEGER*
+
+  On a channel with `option_independent_secrets` (see **independent-secrets**),
+close the channel once we store this many of the peer's per-commitment secrets
+one by one, because they don't fit a shachain: each update adds one, so this
+bounds what one channel costs (about 60 bytes each in sqlite3, and 116 in
+PostgreSQL, 32 of them the secret: at the default, up to about 70 MB a channel
+in sqlite3, or 140 MB in PostgreSQL).  We log a warning at 90%, and at the limit start a mutual close, as
+`close` would; after that the peer only needs as many more as it takes to
+settle the HTLCs in flight.  A peer can still keep a closing channel updating
+while HTLCs remain (with `update_fee`), so once we store 10% more than the
+limit (at least one more) we close the channel unilaterally.  If the limit is
+lowered below what a channel already stores, the 10% counts from where the
+channel is at its next update, and the close starts then if it can.  If the
+mutual close hasn't finished within 48 hours, we close the channel
+unilaterally, as `close` does by default.  A restart resets neither, but gives
+the peer at least 10 minutes to finish the close; and, unlike `close`'s own,
+which a restart forgets, the timeout of a close already started stays even if
+the limit is then set to 0.
+A channel the peer leased from us is closed at its first update after the
+lease expires, or unilaterally before then once the peer has made us store 10%
+more than the limit.  A channel with a pending splice is closed once the splice locks, or straight away if it
+is aborted (an aborted RBF attempt leaves the splice it would have replaced, so
+the close waits for that), with the 10% applying meanwhile.  BOLT 3 recommends
+a limit of at least 1,000,000, since the peer can't learn it: below that we log
+a warning at startup.  0 means no limit (default 1000000).  (Added in
+v26.06.10-blake2b.5).
+
 * **max-dust-htlc-exposure-msat**=*MILLISATOSHI*
 
   Option which limits the total amount of sats to be allowed as dust on a channel.
