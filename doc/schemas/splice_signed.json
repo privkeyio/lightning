@@ -71,6 +71,20 @@
       }
     }
   },
+  "errors": [
+    "The following error codes may occur:",
+    "",
+    "- 351: The channel is disconnected, or channeld isn't running for it yet.",
+    "- 352: No channel with *channel_id*.",
+    "- 353: The channel isn't in a state to splice.",
+    "- 354: The peer doesn't support splicing.",
+    "- 355: Another splice command is still running on the channel.",
+    "- 356: The PSBT is invalid.",
+    "- 358: channeld can't sign the splice now, or the PSBT is missing a signature.",
+    "- 362: The peer aborted the splice before our signatures were saved, so this splice can't confirm. After an RBF, an earlier version that the peer holds our signatures for still can.",
+    "- 363: The splice failed before our signatures were saved, and no reconnect finishes it without us, so it can't confirm. After an RBF, an earlier version that the peer holds our signatures for still can.",
+    "- 364: The splice may still confirm, so look for its *txid* before splicing again. It failed after our signatures were saved, by this call or an earlier one for the same splice, so the peer may hold them; or broadcasting it failed; or it failed before, but the next reconnect finishes it without us, as it needs none of our wallet's signatures. The error's *data* has its *txid*; if broadcasting it failed, the signed *tx* and its *psbt*, to broadcast by hand; and, called again once both sides' signatures are saved, its *psbt*."
+  ],
   "usage": [
     "In this example we funded the psbt from our lightning node, so we can use the lightning node to sign for its funds.",
     "",

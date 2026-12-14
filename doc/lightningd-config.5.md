@@ -477,6 +477,20 @@ Should be between 1 and 483 (default 30).
 
   Option which limits the total amount of sats to be allowed as dust on a channel.
 
+* **splice-sigs-wait**=*SECONDS*
+
+  How long lightning-splice\_signed(7) waits for the peer's `tx_signatures`
+once ours are saved (default 60).  It then fails with code 364, saying the
+splice may still confirm: the peer holds our signatures, a reconnect still
+asks for theirs, and we still broadcast the splice when they come.  Called
+again for a splice whose signatures it saved, it fails with 364 at once.
+Once the peer's signatures are in, it waits for our broadcast, however long
+that takes.  The command also returns once the splice is seen in a block,
+so a value longer
+than a block interval lets it wait for a peer that broadcasts the splice
+without sending its `tx_signatures`.  0 means no limit, as before this
+option.  (Added in v26.06.10-blake2b.5).
+
 * **cltv-delta**=*BLOCKS*
 
   The number of blocks between incoming payments and outgoing payments:

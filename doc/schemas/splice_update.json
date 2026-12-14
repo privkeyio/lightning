@@ -65,6 +65,13 @@
       }
     }
   },
+  "errors": [
+    "These error codes, among others, may occur:",
+    "",
+    "- 362: The peer aborted the splice, so it can't confirm.",
+    "- 363: The splice failed (the peer disconnected, say), so it can't confirm.",
+    "- 364: The splice failed, but the next reconnect finishes it without us, as it needs none of our wallet's signatures (a splice-out, say), so it may still confirm. The error's *data* has its *txid*."
+  ],
   "usage": [
     "Here is an example way to call `splice_update`",
     "",
