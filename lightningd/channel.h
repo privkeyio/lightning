@@ -1003,11 +1003,41 @@ static inline bool channel_has(const struct channel *channel, int f)
  * any after that are in the db. */
 u64 channel_their_revocations(const struct channel *channel);
 
+/* How many of the peer's per-commitment secrets we store individually, in
+ * the db, on an option_independent_secrets channel: those from the first
+ * which didn't fit their_shachain.  0 while they all do. */
+u64 channel_their_stored_secrets(const struct channel *channel);
+
 /* The last per-commitment secret the peer revealed, for
  * `your_last_per_commitment_secret`: all zeroes if they have revealed none.
  * False if it should exist but we can't produce it. */
 bool channel_their_last_secret(const struct channel *channel,
 			       struct secret *secret);
+
+/* Keeps the peer's per-commitment secret for commitment @revokenum, the next
+ * one it owes us: in their_shachain while each one fits it, and on an
+ * option_independent_secrets channel, from the first which doesn't, in the
+ * db, as is every one after it.  False if it doesn't fit their_shachain on a
+ * channel without option_independent_secrets: then nothing is kept. */
+bool channel_add_their_secret(struct channel *channel, u64 revokenum,
+			      const struct secret *secret);
+
+/* Whether the peer's per-commitment secret for commitment @commitnum is one
+ * we store in the db: revoked, and from the first which didn't fit
+ * their_shachain.  onchaind can't derive those from the shachain. */
+bool channel_their_secret_in_db(const struct channel *channel, u64 commitnum);
+
+/* The peer's per-commitment secret for commitment @commitnum, from
+ * their_shachain or the db.  False if the peer hasn't revoked it. */
+bool channel_their_secret(const struct channel *channel, u64 commitnum,
+			  struct secret *secret);
+
+/* Deletes closed channel @dbid's stored per-commitment secrets but the last,
+ * @keep, a batch at a time. */
+void independent_secrets_prune(struct lightningd *ld, u64 dbid, u64 keep);
+
+/* At startup: finishes pruning any closed channel a restart interrupted. */
+void independent_secrets_prune_closed(struct lightningd *ld);
 
 /**
  * Either returns the short_channel_id if it is known or the local alias.

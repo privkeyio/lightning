@@ -289,6 +289,12 @@ struct lightningd {
 
 	/* Any channels which are already closed */
 	struct closed_channel_map *closed_channels;
+	/* Closed channels whose stored option_independent_secrets secrets
+	 * we are deleting, a batch at a time (independent_secrets_prune). */
+	struct independent_secrets_prune *independent_secrets_prunes;
+	struct oneshot *independent_secrets_prune_timer;
+	/* How many of them to delete at a time. */
+	u64 dev_independent_secrets_prune_batch;
 
 	/* 2, unless overridden by --dev-fd-limit-multiplier */
 	u32 fd_limit_multiplier;

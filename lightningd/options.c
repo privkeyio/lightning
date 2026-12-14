@@ -64,6 +64,15 @@ static char *opt_set_u64(const char *arg, u64 *u)
 	return NULL;
 }
 
+static char *opt_set_u64_nonzero(const char *arg, u64 *u)
+{
+	char *err = opt_set_u64(arg, u);
+
+	if (!err && *u == 0)
+		return tal_fmt(tmpctx, "'%s' must be at least 1", arg);
+	return err;
+}
+
 static char *opt_set_u64_dynamic(const char *arg, u64 *u)
 {
 	u64 ignored;
@@ -835,6 +844,11 @@ static void dev_register_opts(struct lightningd *ld)
 		     opt_set_bool,
 		     &ld->dev_fast_gossip_prune,
 		     "Make gossip pruning 120 seconds");
+	clnopt_witharg("--dev-independent-secrets-prune-batch", OPT_DEV|OPT_SHOWINT,
+		       opt_set_u64_nonzero, opt_show_u64,
+		       &ld->dev_independent_secrets_prune_batch,
+		       "How many of a closed channel's stored per-commitment"
+		       " secrets to delete at a time");
 	clnopt_witharg("--dev-force-privkey", OPT_DEV,
 		       opt_force_privkey, NULL, ld,
 		       "Force HSM to use this as node private key");
