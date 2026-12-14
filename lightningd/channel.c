@@ -284,7 +284,28 @@ struct channel_type *desired_channel_type(const tal_t *ctx,
 		type = channel_type_static_remotekey(ctx);
 	if (feature_offered(our_features->bits[INIT_FEATURE], OPT_UNIFIED_SIGS))
 		set_feature_bit(&type->features, OPT_UNIFIED_SIGS);
+	/* Unlike the unified signer, this one is only for peers which have
+	 * it too: everyone else gets the usual shachain channel. */
+	if (feature_negotiated(our_features, their_features,
+			       OPT_INDEPENDENT_SECRETS))
+		channel_type_set_independent_secrets(type);
 	return type;
+}
+
+/* We add it to a type the caller named whenever both of us have it, but
+ * BOLT 2 says the opener SHOULD NOT set a type containing a feature which
+ * was not negotiated. */
+const char *independent_secrets_unnegotiated(const struct lightningd *ld,
+					     const struct peer *peer,
+					     const struct channel_type *ctype)
+{
+	if (ld->dev_any_channel_type
+	    || !channel_type_has(ctype, OPT_INDEPENDENT_SECRETS)
+	    || feature_negotiated(ld->our_features, peer->their_features,
+				  OPT_INDEPENDENT_SECRETS))
+		return NULL;
+	return "channel_type has option_independent_secrets, which the peer"
+		" doesn't offer";
 }
 
 u64 channel_their_revocations(const struct channel *channel)

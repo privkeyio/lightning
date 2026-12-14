@@ -3506,6 +3506,7 @@ static struct command_result *json_openchannel_init(struct command *cmd,
 	struct peer *peer;
 	struct amount_sat psbt_val;
 	struct command_result *res;
+	const char *err;
 
 	info->cmd = cmd;
 	if (!param_check(cmd, buffer, params,
@@ -3571,11 +3572,21 @@ static struct command_result *json_openchannel_init(struct command *cmd,
 	if (!info->ctype)
 		info->ctype = desired_channel_type(info, cmd->ld->our_features,
 						   peer->their_features);
-	/* We require the unified signer on new channels, so add it to a
-	 * caller-supplied type rather than refusing the request. */
-	else if (feature_offered(cmd->ld->our_features->bits[INIT_FEATURE],
-				 OPT_UNIFIED_SIGS))
-		channel_type_set_unified_sigs(info->ctype);
+	else {
+		/* We require the unified signer on new channels, so add it
+		 * to a caller-supplied type rather than refusing the
+		 * request. */
+		if (feature_offered(cmd->ld->our_features->bits[INIT_FEATURE],
+				    OPT_UNIFIED_SIGS))
+			channel_type_set_unified_sigs(info->ctype);
+		/* option_independent_secrets changes which secrets we
+		 * accept, not the commitment, so it joins whenever both of us
+		 * have it. */
+		if (feature_negotiated(cmd->ld->our_features,
+				       peer->their_features,
+				       OPT_INDEPENDENT_SECRETS))
+			channel_type_set_independent_secrets(info->ctype);
+	}
 
 	if (!cmd->ld->dev_any_channel_type &&
 	    !channel_type_accept(tmpctx,
@@ -3584,6 +3595,10 @@ static struct command_result *json_openchannel_init(struct command *cmd,
 		return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
 				    "channel_type not supported");
 	}
+
+	err = independent_secrets_unnegotiated(cmd->ld, peer, info->ctype);
+	if (err)
+		return command_fail(cmd, JSONRPC2_INVALID_PARAMS, "%s", err);
 
 	/* BOLT #2:
 	 *  - if both nodes advertised `option_support_large_channel`:
