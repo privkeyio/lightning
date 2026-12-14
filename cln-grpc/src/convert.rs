@@ -3600,6 +3600,16 @@ impl From<responses::ListconfigsConfigsMaxindependentsecrets> for pb::Listconfig
 }
 
 #[allow(unused_variables)]
+impl From<responses::ListconfigsConfigsMaxindependentsecretschannels> for pb::ListconfigsConfigsMaxindependentsecretschannels {
+    fn from(c: responses::ListconfigsConfigsMaxindependentsecretschannels) -> Self {
+        Self {
+            source: c.source, // Rule #2 for type string
+            value_int: c.value_int, // Rule #2 for type u32
+        }
+    }
+}
+
+#[allow(unused_variables)]
 impl From<responses::ListconfigsConfigsMincapacitysat> for pb::ListconfigsConfigsMincapacitysat {
     fn from(c: responses::ListconfigsConfigsMincapacitysat) -> Self {
         Self {
@@ -3852,6 +3862,7 @@ impl From<responses::ListconfigsConfigs> for pb::ListconfigsConfigs {
             max_concurrent_htlcs: c.max_concurrent_htlcs.map(|v| v.into()),
             max_dust_htlc_exposure_msat: c.max_dust_htlc_exposure_msat.map(|v| v.into()),
             max_independent_secrets: c.max_independent_secrets.map(|v| v.into()),
+            max_independent_secrets_channels: c.max_independent_secrets_channels.map(|v| v.into()),
             min_capacity_sat: c.min_capacity_sat.map(|v| v.into()),
             network: c.network.map(|v| v.into()),
             offline: c.offline.map(|v| v.into()),

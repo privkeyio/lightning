@@ -324,6 +324,71 @@ const char *dev_independent_secrets_refused(const struct lightningd *ld,
 		" option_independent_secrets";
 }
 
+/* Does @c count against max_independent_secrets_channels: a channel with
+ * option_independent_secrets which the peer opened, from when we accept its
+ * offer until its secrets are gone? */
+static bool independent_secrets_counted(const struct channel *c)
+{
+	if (c->opener != REMOTE)
+		return false;
+	/* Still being opened: from when we accepted the offer. */
+	if (c->dbid == 0)
+		return c->independent_secrets_offer;
+	if (!c->type || !channel_has(c, OPT_INDEPENDENT_SECRETS))
+		return false;
+	/* A closed channel keeps the secrets it stored until it is
+	 * irrevocably resolved (wallet_channel_close), and then leaves
+	 * peer->channels.  One which stored none costs nothing. */
+	return !channel_state_closed(c->state) || c->their_secrets_in_db;
+}
+
+/* How many channels from @peer count, but not @opening (the one being
+ * checked, whether in peer->channels or the uncommitted v1 open). */
+static u32 independent_secrets_peer_count(const struct peer *peer,
+					  const struct channel *opening)
+{
+	const struct channel *c;
+	u32 num = 0;
+
+	list_for_each(&peer->channels, c, list) {
+		if (c != opening && independent_secrets_counted(c))
+			num++;
+	}
+	/* A v1 open in flight, from when we accepted its offer. */
+	if (peer->uncommitted_channel
+	    && peer->uncommitted_channel->independent_secrets)
+		num++;
+	return num;
+}
+
+/* lightning-blake2b/bolts#17, BOLT 3:
+ *  - if both peers set `option_independent_secrets`:
+ *...
+ *    - MAY refuse such a channel by its own policy, for example from a peer
+ *      that already has many such channels with it.
+ *
+ * Each such channel can make us store up to about 1.2 times
+ * max_independent_secrets secrets, so this bounds what one peer costs. */
+const char *independent_secrets_peer_refused(const struct lightningd *ld,
+					     const struct peer *peer,
+					     const struct channel *opening,
+					     const struct channel_type *ctype)
+{
+	if (!channel_type_has(ctype, OPT_INDEPENDENT_SECRETS))
+		return NULL;
+
+	if (ld->max_independent_secrets_channels != 0
+	    && independent_secrets_peer_count(peer, opening)
+	       >= ld->max_independent_secrets_channels)
+		return tal_fmt(tmpctx, "Too many channels with"
+			       " option_independent_secrets which you opened,"
+			       " counting those still opening and those whose"
+			       " secrets we still store: we accept at most %u",
+			       ld->max_independent_secrets_channels);
+
+	return NULL;
+}
+
 u64 channel_their_revocations(const struct channel *channel)
 {
 	if (channel->their_secrets_in_db)
@@ -656,6 +721,7 @@ struct channel *new_unsaved_channel(struct peer *peer,
 	shachain_init(&channel->their_shachain.chain);
 	channel->their_secrets_in_db = false;
 	channel->their_secrets_received = 0;
+	channel->independent_secrets_offer = false;
 	channel->independent_secrets_warned = false;
 	channel->independent_secrets_lease_logged = false;
 	channel->independent_secrets_splice_logged = false;
@@ -831,6 +897,7 @@ struct channel *new_channel(struct peer *peer, u64 dbid,
 	 * shachain (option_independent_secrets). */
 	channel->their_secrets_in_db = false;
 	channel->their_secrets_received = 0;
+	channel->independent_secrets_offer = false;
 	channel->independent_secrets_warned = false;
 	channel->independent_secrets_lease_logged = false;
 	channel->independent_secrets_splice_logged = false;

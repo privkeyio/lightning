@@ -11279,6 +11279,12 @@ pub mod responses {
 	}
 
 	#[derive(Clone, Debug, Deserialize, Serialize)]
+	pub struct ListconfigsConfigsMaxindependentsecretschannels {
+	    pub source: String,
+	    pub value_int: u32,
+	}
+
+	#[derive(Clone, Debug, Deserialize, Serialize)]
 	pub struct ListconfigsConfigsMincapacitysat {
 	    #[serde(skip_serializing_if = "Option::is_none")]
 	    pub dynamic: Option<bool>,
@@ -11601,6 +11607,9 @@ pub mod responses {
 	    #[serde(rename = "max-independent-secrets")]
 	    #[serde(skip_serializing_if = "Option::is_none")]
 	    pub max_independent_secrets: Option<ListconfigsConfigsMaxindependentsecrets>,
+	    #[serde(rename = "max-independent-secrets-channels")]
+	    #[serde(skip_serializing_if = "Option::is_none")]
+	    pub max_independent_secrets_channels: Option<ListconfigsConfigsMaxindependentsecretschannels>,
 	    #[serde(rename = "min-capacity-sat")]
 	    #[serde(skip_serializing_if = "Option::is_none")]
 	    pub min_capacity_sat: Option<ListconfigsConfigsMincapacitysat>,

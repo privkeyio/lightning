@@ -2318,6 +2318,9 @@ void handle_peer_spoke(struct lightningd *ld, const u8 *msg)
 					      peer->ld->config.fee_base,
 					      peer->ld->config.fee_per_satoshi);
 		channel->cid = channel_id;
+		/* The peer is opening it.  Set before anything counts the
+		 * peer's channels (independent_secrets_peer_refused). */
+		channel->opener = REMOTE;
 		pfd = sockpair(tmpctx, channel, &other_fd, &error);
 		if (!pfd)
 			goto send_error;

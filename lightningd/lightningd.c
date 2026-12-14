@@ -169,6 +169,7 @@ static struct lightningd *new_lightningd(const tal_t *ctx)
 	/* About 60MB of the db in sqlite3, or 116MB in PostgreSQL: with the
 	 * margins past it, up to about 70MB or 140MB a channel. */
 	ld->max_independent_secrets = 1000000;
+	ld->max_independent_secrets_channels = 1;
 	/* As long as `close` waits by default. */
 	ld->dev_independent_secrets_close_timeout = 48 * 60 * 60;
 	ld->dev_handshake_no_reply = false;

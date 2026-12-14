@@ -441,6 +441,10 @@ struct lightningd {
 	/* On an option_independent_secrets channel, how many of the peer's
 	 * secrets we store one by one before we close it (0: no limit). */
 	u64 max_independent_secrets;
+	/* How many channels with option_independent_secrets one peer may
+	 * have opened to us, counting opens in flight and closed channels
+	 * whose secrets we still store (0: no limit). */
+	u32 max_independent_secrets_channels;
 	/* How long the mutual close we start at that limit may take before
 	 * we close the channel unilaterally, in seconds. */
 	u32 dev_independent_secrets_close_timeout;

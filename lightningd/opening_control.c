@@ -744,7 +744,8 @@ openchannel_hook_final(struct openchannel_hook_payload *payload STEALS)
 						      "`open_channel` from "
 						      "peer");
 		uc->got_offer = true;
-	}
+	} else
+		uc->independent_secrets = false;
 
 	/* Determine the wallet index for our_upfront_shutdown_script,
 	 * NULL if not found. */
@@ -897,6 +898,10 @@ static void opening_got_offer(struct subd *openingd,
 
 	errmsg = dev_independent_secrets_refused(openingd->ld,
 						 payload->channel_type);
+	if (!errmsg)
+		errmsg = independent_secrets_peer_refused(openingd->ld,
+							  uc->peer, NULL,
+							  payload->channel_type);
 	if (errmsg) {
 		subd_send_msg(openingd,
 			      take(towire_openingd_got_offer_reply(NULL, errmsg,
@@ -916,6 +921,10 @@ static void opening_got_offer(struct subd *openingd,
 		return;
 	}
 
+	/* Count it from now, so another open from the peer meanwhile sees
+	 * it. */
+	uc->independent_secrets = channel_type_has(payload->channel_type,
+						   OPT_INDEPENDENT_SECRETS);
 	tal_add_destructor2(openingd, openchannel_payload_remove_openingd, payload);
 	plugin_hook_call_openchannel(openingd->ld, NULL, payload);
 }

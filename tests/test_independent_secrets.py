@@ -162,6 +162,119 @@ def test_independent_secrets_refused_unless_both_offer(node_factory):
     l4.daemon.wait_for_log(r'option_independent_secrets was not negotiated')
 
 
+PER_PEER_REFUSED = (r'Too many channels with option_independent_secrets which you opened,'
+                    r' counting those still opening and those whose secrets we still store:'
+                    r' we accept at most ')
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+def test_independent_secrets_channels_per_peer(node_factory, bitcoind):
+    """A peer may have opened max-independent-secrets-channels channels with
+    the add-on to us, 1 by default: we refuse another from it, as BOLT 3
+    allows, until one closes (one which stored no secrets counts no more once
+    it is closing).  Channels we open aren't counted, nor are channels
+    without the add-on."""
+    l1, l2, l3 = node_factory.get_nodes(3, opts=[ON, ON, {**ON, 'max-independent-secrets-channels': 2}])
+    assert l2.rpc.listconfigs('max-independent-secrets-channels')['configs']['max-independent-secrets-channels']['value_int'] == 1
+
+    # An output for each channel l1 opens, since each spends one.
+    for _ in range(5):
+        l1.fundwallet(2 * 10**6)
+    l2.fundwallet(2 * 10**6)
+    l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+    l1.rpc.connect(l3.info['id'], 'localhost', l3.port)
+    first = l1.rpc.fundchannel(l2.info['id'], 10**6)['channel_id']
+    with pytest.raises(RpcError, match=PER_PEER_REFUSED + r'1'):
+        l1.rpc.fundchannel(l2.info['id'], 10**6)
+    l2.daemon.wait_for_log(r'Too many channels with option_independent_secrets')
+
+    # One l2 opens itself isn't counted, by l2; nor by l1, for which it is
+    # the first l2 has opened.
+    l2.rpc.fundchannel(l1.info['id'], 10**6)
+
+    # Another node lets l1 open two.
+    l1.rpc.fundchannel(l3.info['id'], 10**6)
+    l1.rpc.fundchannel(l3.info['id'], 10**6)
+    with pytest.raises(RpcError, match=r'at most 2'):
+        l1.rpc.fundchannel(l3.info['id'], 10**6)
+
+    # Once l1's first channel to l2 has closed, l1 can open another.
+    bitcoind.generate_block(6, wait_for_mempool=4)
+    wait_for(lambda: all(c['state'] == 'CHANNELD_NORMAL' for c in l1.rpc.listpeerchannels(l2.info['id'])['channels']))
+    l1.rpc.close(first)
+    wait_for(lambda: [c['state'] for c in l2.rpc.listpeerchannels(l1.info['id'])['channels'] if c['channel_id'] == first]
+             in (['CLOSINGD_COMPLETE'], ['FUNDING_SPEND_SEEN'], ['ONCHAIN'], []))
+    l1.rpc.fundchannel(l2.info['id'], 10**6)
+
+
+@pytest.mark.openchannel('v2')
+def test_independent_secrets_channels_in_flight(node_factory, bitcoind, executor):
+    """An open counts against max-independent-secrets-channels from when we
+    accept its offer, before the openchannel2 hook has decided on it, so the
+    peer can't get past the limit with v2 opens in flight at the same time:
+    while the hook holds one, the next is refused.  (A v1 open in flight
+    counts the same way, but a Core Lightning peer which offers dual funding
+    only opens with v2.)"""
+    hold = os.path.join(node_factory.directory, 'openchannel2-release')
+    l1, l2 = node_factory.get_nodes(2, opts=[ON, {**ON,
+                                                  'plugin': os.path.join(os.path.dirname(__file__),
+                                                                         'plugins/openchannel2_hold.py'),
+                                                  'openchannel2-hold-file': hold}])
+    for _ in range(3):
+        l1.fundwallet(2 * 10**6)
+    l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+
+    def psbt():
+        return l1.rpc.fundpsbt(10**6, '253perkw', 250, reserve=0)['psbt']
+
+    first = executor.submit(l1.rpc.openchannel_init, l2.info['id'], 10**6, psbt())
+    l2.daemon.wait_for_log(r'Holding openchannel2')
+    second = executor.submit(l1.rpc.openchannel_init, l2.info['id'], 10**6, psbt())
+    with pytest.raises(RpcError, match=PER_PEER_REFUSED + r'1'):
+        second.result(TIMEOUT)
+
+    # Once the hook has let it through, it still counts.
+    Path(hold).touch()
+    start = first.result(TIMEOUT)
+    with pytest.raises(RpcError, match=PER_PEER_REFUSED + r'1'):
+        l1.rpc.openchannel_init(l2.info['id'], 10**6, psbt())
+
+    # Once it is aborted, it doesn't count.
+    l1.rpc.openchannel_abort(start['channel_id'])
+    wait_for(lambda: l2.rpc.listpeerchannels()['channels'] == [])
+    l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+    l1.rpc.openchannel_init(l2.info['id'], 10**6, psbt())
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+def test_independent_secrets_channels_closing(node_factory, bitcoind):
+    """A channel which stored secrets keeps counting against
+    max-independent-secrets-channels while it closes, until its outputs are
+    resolved and its secrets are gone, since they cost us until then."""
+    l1, l2 = node_factory.line_graph(2, opts=[SENDER, ON])
+    pay_back_and_forth(l1, l2, 2)
+    assert stored_secrets(l2) != []
+    l1.fundwallet(2 * 10**6)
+
+    l1.rpc.dev_fail(l2.info['id'])
+    l1.wait_for_channel_onchain(l2.info['id'])
+    bitcoind.generate_block(1)
+    wait_for(lambda: only_one(l2.rpc.listpeerchannels(l1.info['id'])['channels'])['state'] == 'ONCHAIN')
+    l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+    with pytest.raises(RpcError, match=PER_PEER_REFUSED + r'1'):
+        l1.rpc.fundchannel(l2.info['id'], 10**6)
+
+    # Once l2 has forgotten it, keeping only the last secret, it doesn't.
+    bitcoind.generate_block(110)
+    sync_blockheight(bitcoind, [l1, l2])
+    wait_for(lambda: l2.rpc.listpeerchannels(l1.info['id'])['channels'] == [])
+    wait_for(lambda: len(stored_secrets(l2)) == 1)
+    l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+    l1.rpc.fundchannel(l2.info['id'], 10**6)
+
+
 @pytest.mark.parametrize("bit", [OPT_INDEPENDENT_SECRETS + 1, OPT_INDEPENDENT_SECRETS])
 def test_independent_secrets_plugin_featurebits(node_factory, bit):
     """A plugin's featurebits can't turn it on behind --independent-secrets'

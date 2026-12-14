@@ -3239,6 +3239,7 @@ message ListconfigsConfigs {
 	optional ListconfigsConfigsCurrencyratedisablesource currencyrate_disable_source = 75;
 	optional ListconfigsConfigsIndependentsecrets independent_secrets = 76;
 	optional ListconfigsConfigsMaxindependentsecrets max_independent_secrets = 77;
+	optional ListconfigsConfigsMaxindependentsecretschannels max_independent_secrets_channels = 78;
 }
 
 message ListconfigsConfigsAddr {
@@ -3513,6 +3514,11 @@ message ListconfigsConfigsMaxdusthtlcexposuremsat {
 message ListconfigsConfigsMaxindependentsecrets {
 	string source = 1;
 	uint64 value_int = 2;
+}
+
+message ListconfigsConfigsMaxindependentsecretschannels {
+	string source = 1;
+	uint32 value_int = 2;
 }
 
 message ListconfigsConfigsMincapacitysat {

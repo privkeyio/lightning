@@ -172,6 +172,10 @@ struct channel {
 	bool their_secrets_in_db;
 	u64 their_secrets_received;
 	struct secret their_last_secret;
+	/* Not yet saved, the peer is opening it, and we accepted its offer of
+	 * option_independent_secrets: it counts against
+	 * max_independent_secrets_channels while in flight. */
+	bool independent_secrets_offer;
 	/* What we have done about max_independent_secrets (not saved). */
 	bool independent_secrets_warned, independent_secrets_lease_logged;
 	bool independent_secrets_splice_logged;
@@ -1097,5 +1101,15 @@ const char *independent_secrets_unnegotiated(const struct lightningd *ld,
  * type, or NULL if it will. */
 const char *dev_independent_secrets_refused(const struct lightningd *ld,
 					    const struct channel_type *ctype);
+
+/* Why we won't accept a channel of this type which @peer opens, or NULL if we
+ * will: it has option_independent_secrets, and the peer has opened
+ * max_independent_secrets_channels such channels to us, counting opens in
+ * flight and closed channels whose secrets we still store.  @opening is the
+ * channel being opened, if it is already in peer->channels. */
+const char *independent_secrets_peer_refused(const struct lightningd *ld,
+					     const struct peer *peer,
+					     const struct channel *opening,
+					     const struct channel_type *ctype);
 
 #endif /* LIGHTNING_LIGHTNINGD_CHANNEL_H */
