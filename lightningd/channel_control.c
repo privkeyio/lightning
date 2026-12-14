@@ -8,6 +8,7 @@
 #include <common/json_command.h>
 #include <common/psbt_open.h>
 #include <common/shutdown_scriptpubkey.h>
+#include <common/timeout.h>
 #include <common/wire_error.h>
 #include <connectd/connectd_wiregen.h>
 #include <errno.h>
@@ -256,6 +257,60 @@ static void splice_signed_succeed(struct splice_command *cc,
 	was_pending(command_success(cc->cmd, response));
 }
 
+/* A splice_signed fails with our signatures saved: the peer may hold them,
+ * and so may broadcast the splice.  Say so, with its own code.  If we have
+ * the signed splice (tx, and its psbt), it goes in the data too, so it can
+ * be broadcast by hand. */
+static void splice_signed_fail_saved(struct splice_command *cc,
+				     const char *why,
+				     const struct bitcoin_tx *tx,
+				     const struct wally_psbt *psbt)
+{
+	struct json_stream *js;
+
+	js = json_stream_fail(cc->cmd, SPLICE_MAY_BE_COMMITTED,
+			      tal_fmt(tmpctx, "Splice command failed: %s;"
+				      " the peer may hold our signatures"
+				      " for splice %s, so it may still"
+				      " confirm", why,
+				      fmt_bitcoin_txid(tmpctx,
+						       &cc->signed_txid)));
+	json_add_txid(js, "txid", &cc->signed_txid);
+	if (tx) {
+		u8 *tx_bytes = linearize_tx(tmpctx, tx);
+		json_add_hex(js, "tx", tx_bytes, tal_bytelen(tx_bytes));
+	}
+	if (psbt)
+		json_add_psbt(js, "psbt", psbt);
+	json_object_end(js);
+	was_pending(command_failed(cc->cmd, js));
+}
+
+/* The splice was aborted.  The peer can still broadcast one it holds our
+ * signatures for, so a splice_signed that saved them says so, unless the
+ * abort deleted that very splice (deleted): channeld takes no abort of one
+ * whose signatures it sent, so that one can't confirm. */
+static void splice_command_aborted(struct splice_command *cc,
+				   const char *reason,
+				   const struct bitcoin_txid *deleted)
+{
+	if (cc->signing && cc->sigs_saved
+	    && !(deleted && bitcoin_txid_eq(deleted, &cc->signed_txid)))
+		splice_signed_fail_saved(cc, reason, NULL, NULL);
+	else
+		was_pending(command_fail(cc->cmd, SPLICE_ABORT, "%s", reason));
+}
+
+static void splice_sigs_timeout(struct splice_command *cc)
+{
+	splice_signed_fail_saved(cc,
+				 tal_fmt(tmpctx, "the peer's signatures have"
+					 " not come in the %u seconds since"
+					 " ours were saved",
+					 cc->channel->peer->ld->splice_sigs_wait),
+				 NULL, NULL);
+}
+
 static void handle_splice_funding_error(struct lightningd *ld,
 					 struct channel *channel,
 					 const u8 *msg)
@@ -384,8 +439,7 @@ static void handle_splice_abort(struct lightningd *ld,
 					    &inflight->funding->outpoint)) {
 			cc = splice_command_for_chan(ld, channel);
 			if (cc)
-				was_pending(command_fail(cc->cmd, SPLICE_ABORT,
-							 "%s", reason));
+				splice_command_aborted(cc, reason, NULL);
 			channel_internal_error(channel,
 					       "abort outpoint %s does not"
 					       " match ours %s",
@@ -404,7 +458,8 @@ static void handle_splice_abort(struct lightningd *ld,
 
 	cc = splice_command_for_chan(ld, channel);
 	if (cc)
-		was_pending(command_fail(cc->cmd, SPLICE_ABORT, "%s", reason));
+		splice_command_aborted(cc, reason,
+				       outpoint ? &outpoint->txid : NULL);
 	else
 		log_peer_unusual(ld->log, &peer->id, "Splice aborted"
 				 " %s", reason);
@@ -601,18 +656,16 @@ static void check_utxo_block(struct bitcoind *bitcoind UNUSED,
 	struct splice_command *cc;
 
 	if(!txout) {
+		/* Only a splice_signed whose signatures went out waits on our
+		 * broadcast (handle_splice_confirmed_signed()), and the peer
+		 * holds them, so the splice may still confirm. */
 		cc = info->cc;
 		if (cc)
-			was_pending(command_fail(cc->cmd,
-						 SPLICE_BROADCAST_FAIL,
-						 "Error broadcasting splice"
-						 " %s. Unsent tx discarded"
-						 " %s.",
-						 info->err_msg,
-						 info->final_tx && info->final_tx->wtx ?
-							 fmt_wally_tx(tmpctx,
-								      info->final_tx->wtx)
-							 : "NULL"));
+			splice_signed_fail_saved(cc,
+						 tal_fmt(tmpctx, "error"
+							 " broadcasting it: %s",
+							 info->err_msg),
+						 info->final_tx, info->psbt);
 
 		log_unusual(info->channel->log,
 			    "Error broadcasting splice"
@@ -1150,12 +1203,19 @@ static void handle_update_inflight(struct lightningd *ld,
 
 	/* channeld says when this saves the signatures splice_signed gave it
 	 * (splice_initiator_user_signed()): a reconnect now resumes the
-	 * splice and sends them, so the command waits for the peer's
-	 * signatures, connected or not. */
+	 * splice and sends them.  The command then waits for the peer's
+	 * signatures, connected or not, but not for ever: the bound starts
+	 * now, and a reconnect doesn't restart it.  A splice_sigs_wait of 0
+	 * means no bound, as before there was one.  The timer is cc's, so it
+	 * goes when the command does. */
 	cc = splice_command_for_chan(ld, channel);
 	if (cc && cc->signing && saves_user_sigs && !cc->sigs_saved) {
 		cc->sigs_saved = true;
 		cc->signed_txid = txid;
+		if (ld->splice_sigs_wait)
+			new_reltimer(ld->timers, cc,
+				     time_from_sec(ld->splice_sigs_wait),
+				     splice_sigs_timeout, cc);
 	}
 
 	channel_watch_inflight_outs(ld, channel);
@@ -1929,15 +1989,15 @@ void channel_fail_splice_command(struct channel *channel, const char *why,
 		return;
 	}
 
-	/* No reconnect resumes this splice. */
+	/* No reconnect resumes this splice, but the peer may hold our
+	 * signatures already. */
 	if (!resumable) {
-		was_pending(command_fail(cc->cmd, SPLICE_CHANNEL_ERROR,
-					 "Splice command failed: %s", why));
+		splice_signed_fail_saved(cc, why, NULL, NULL);
 		return;
 	}
 
 	/* A reconnect resumes the splice, and our broadcast (or the splice
-	 * on chain) answers the command. */
+	 * on chain) answers the command, within splice_sigs_wait. */
 }
 
 bool peer_start_channeld(struct channel *channel,

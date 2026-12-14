@@ -20,7 +20,10 @@ bool peer_start_channeld(struct channel *channel,
  * command waiting on it, so it doesn't wait for ever and leave later
  * splices refused as busy.  If channeld has saved splice_signed's
  * signatures and the channel can resume (resumable), a reconnect resumes
- * the splice and our broadcast answers it, so that one waits. */
+ * the splice and our broadcast answers it, so that one waits, for
+ * splice_sigs_wait seconds at most from when they were saved (unless that
+ * is 0).  If it can't resume, the command fails saying the peer may hold
+ * them. */
 void channel_fail_splice_command(struct channel *channel, const char *why,
 				 bool resumable);
 

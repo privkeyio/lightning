@@ -423,6 +423,10 @@ struct lightningd {
 	 * more than us, so our wait for theirs can be tested. */
 	bool dev_splice_sign_first;
 
+	/* How long a splice_signed whose signatures channeld saved waits,
+	 * from then, for the peer's signatures. */
+	u32 splice_sigs_wait;
+
 	/* Allow changing of shutdown output point even if dangerous */
 	bool dev_allow_shutdown_destination_change;
 

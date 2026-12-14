@@ -315,6 +315,84 @@ def test_splice_signed_waits_through_disconnect(node_factory, bitcoind, executor
     l2.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
 
 
+SPLICE_MAY_BE_COMMITTED = 364
+
+
+def splice_signed_may_be_committed(fut, match):
+    """splice_signed failed after saving our signatures: code 364, and the
+    splice's txid in the data."""
+    with pytest.raises(RpcError, match=match) as err:
+        fut.result(TIMEOUT)
+    assert err.value.error['code'] == SPLICE_MAY_BE_COMMITTED
+    txid = err.value.error['data']['txid']
+    assert ('the peer may hold our signatures for splice ' + txid
+            + ', so it may still confirm') in err.value.error['message']
+    return txid
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+def test_splice_signed_sigs_wait_ends(node_factory, bitcoind, executor):
+    """If the peer's tx_signatures don't come, that splice_signed fails
+    splice-sigs-wait seconds after it saved our signatures, saying the
+    splice may still confirm (and it does, when the peer reconnects).  The
+    peer stays connected: the bound doesn't wait for channeld to go."""
+    l1, l2 = splice_lost_sigs_nodes(node_factory,
+                                    {'splice-sigs-wait': 5})
+    fut = splice_signed_without_their_sigs(l1, l2, executor)
+
+    txid = splice_signed_may_be_committed(
+        fut, r"the peer's signatures have not come in the 5 seconds since"
+        r" ours were saved")
+    assert only_one(l1.rpc.listpeerchannels(l2.info['id'])['channels'])['peer_connected']
+    assert bitcoind.rpc.getrawmempool() == []
+
+    # The reconnect resumes the splice, and it confirms.
+    l1.rpc.disconnect(l2.info['id'], force=True)
+    l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+    bitcoind.generate_block(6, wait_for_mempool=txid)
+    l1.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
+    l2.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+def test_splice_signed_sigs_wait_not_restarted(node_factory, bitcoind, executor):
+    """The bound counts from when our signatures were saved: a disconnect
+    and reconnect in between don't restart it."""
+    # Our tx_signatures are lost again on the reconnect, so the splice
+    # doesn't complete before the bound.
+    l1, l2 = splice_lost_sigs_nodes(node_factory,
+                                    {'splice-sigs-wait': 20}, drops=2)
+    fut = splice_signed_without_their_sigs(l1, l2, executor)
+    start = time.time()
+
+    time.sleep(12)
+    assert not fut.done()
+    l1.rpc.disconnect(l2.info['id'], force=True)
+    l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+    l1.daemon.wait_for_log(r'dev_disconnect: \$WIRE_TX_SIGNATURES')
+
+    # Restarted at the reconnect, it would end 32 seconds after the start.
+    splice_signed_may_be_committed(fut, r"in the 20 seconds since ours were saved")
+    assert time.time() - start < 28
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+def test_splice_signed_fails_may_be_committed(node_factory, bitcoind, executor):
+    """A failure no reconnect resumes from, with our signatures saved, says
+    the peer may hold them, with code 364 and the txid."""
+    l1, l2 = splice_lost_sigs_nodes(node_factory)
+    fut = splice_signed_without_their_sigs(l1, l2, executor)
+
+    l1.rpc.dev_fail(l2.info['id'])
+    splice_signed_may_be_committed(fut, r'Failing due to dev-fail command')
+
+
 @pytest.mark.openchannel('v1')
 @pytest.mark.openchannel('v2')
 @unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
@@ -352,3 +430,74 @@ def test_splice_signed_answered_by_chain(node_factory, bitcoind, executor):
     res = fut.result(TIMEOUT)
     assert res['txid'] == txid
     assert bitcoind.rpc.getrawtransaction(txid) == res['tx']
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+def test_splice_sigs_wait_zero(node_factory, bitcoind, executor):
+    """splice-sigs-wait=0 means no limit, as before the option: splice_signed
+    waits for the peer's tx_signatures however long they take."""
+    l1, l2 = splice_lost_sigs_nodes(node_factory, {'splice-sigs-wait': 0})
+    assert l1.rpc.listconfigs('splice-sigs-wait')['configs']['splice-sigs-wait']['value_int'] == 0
+    fut = splice_signed_without_their_sigs(l1, l2, executor)
+
+    # A wait of 0 seconds would have failed it straight away.
+    time.sleep(5)
+    assert not fut.done()
+
+    # The reconnect resumes the splice, and our broadcast answers it.
+    l1.rpc.disconnect(l2.info['id'], force=True)
+    l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+    txid = fut.result(TIMEOUT)['txid']
+    bitcoind.generate_block(6, wait_for_mempool=txid)
+    l1.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
+    l2.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
+
+
+def failing_sendrawtransaction(r):
+    return {'id': r['id'], 'result': None,
+            'error': {'code': -26, 'message': 'min relay fee not met'}}
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+def test_splice_signed_broadcast_fails(node_factory, bitcoind):
+    """If broadcasting the splice fails, splice_signed fails with 364, since
+    the peer holds our signatures, and its data has the signed splice, so it
+    can be broadcast by hand."""
+    l1 = node_factory.get_node()
+    l2 = node_factory.get_node()
+    l1.openchannel(l2, 1000000)
+    chan_id = l1.get_channel_id(l2)
+
+    # Both nodes broadcast the splice once it's signed: neither gets it out.
+    for n in (l1, l2):
+        n.daemon.rpcproxy.mock_rpc('sendrawtransaction',
+                                   failing_sendrawtransaction)
+
+    funds_result = l1.rpc.fundpsbt("107527sat", 0, 0, excess_as_change=True)
+    result = l1.rpc.splice_init(chan_id, 100000, funds_result['psbt'])
+    result = l1.rpc.splice_update(chan_id, result['psbt'])
+    assert result['commitments_secured'] is False
+    result = l1.rpc.splice_update(chan_id, result['psbt'])
+    assert result['commitments_secured'] is True
+    result = l1.rpc.signpsbt(result['psbt'])
+
+    with pytest.raises(RpcError, match=r'error broadcasting it') as err:
+        l1.rpc.splice_signed(chan_id, result['signed_psbt'])
+    assert err.value.error['code'] == SPLICE_MAY_BE_COMMITTED
+    data = err.value.error['data']
+    assert bitcoind.rpc.decoderawtransaction(data['tx'])['txid'] == data['txid']
+    psbt_v0 = l1.rpc.setpsbtversion(data['psbt'], 0)['psbt']
+    assert bitcoind.rpc.decodepsbt(psbt_v0)['tx']['txid'] == data['txid']
+    assert bitcoind.rpc.getrawmempool() == []
+
+    # Broadcast by hand, the splice confirms.
+    for n in (l1, l2):
+        n.daemon.rpcproxy.mock_rpc('sendrawtransaction', None)
+    bitcoind.rpc.sendrawtransaction(data['tx'])
+    bitcoind.generate_block(6, wait_for_mempool=data['txid'])
+    l1.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
+    l2.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
