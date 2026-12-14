@@ -106,8 +106,13 @@ struct htlc_out *channel_has_htlc_out(const struct channel *channel UNNEEDED)
 bool channel_has_pending_inflights(const struct channel *channel UNNEEDED)
 { fprintf(stderr, "channel_has_pending_inflights called!\n"); abort(); }
 /* Generated stub for channel_htlcmax_lower */
-void channel_htlcmax_lower(struct channel *channel UNNEEDED, struct amount_msat newmax UNNEEDED)
+void channel_htlcmax_lower(struct channel *channel UNNEEDED, struct amount_msat newmax UNNEEDED,
+			   struct amount_msat old_possible UNNEEDED)
 { fprintf(stderr, "channel_htlcmax_lower called!\n"); abort(); }
+/* Generated stub for channel_htlcmax_raise */
+void channel_htlcmax_raise(struct channel *channel UNNEEDED,
+			   struct amount_msat old_possible UNNEEDED)
+{ fprintf(stderr, "channel_htlcmax_raise called!\n"); abort(); }
 /* Generated stub for channel_important_filter */
 bool channel_important_filter(const struct channel *channel UNNEEDED, void *unused UNNEEDED)
 { fprintf(stderr, "channel_important_filter called!\n"); abort(); }

@@ -445,6 +445,7 @@ struct channel *new_unsaved_channel(struct peer *peer,
 	channel->inflight_cap_peer_bit = false;
 	channel->inflight_cap_htlcmax = NULL;
 	channel->htlcmax_user = NULL;
+	channel->htlcmax_raise_from = NULL;
 	channel->inflight_cap_conn = AMOUNT_MSAT(0);
 	channel->inflight_cap_conn_peer_bit = false;
 	/* Nothing happened yet */
@@ -647,15 +648,15 @@ static bool inflight_cap_htlcmax(struct channel *channel, bool *save)
 	return amount_msat_greater(newmax, old);
 }
 
-void channel_htlcmax_lower(struct channel *channel, struct amount_msat newmax)
+void channel_htlcmax_lower(struct channel *channel, struct amount_msat newmax,
+			   struct amount_msat old_possible)
 {
 	struct amount_msat old = channel->htlc_maximum_msat;
 
 	/* If it was the value we set to follow the sending cap
 	 * (lightning-blake2b/bolts#20), or the opening cap before we set one,
 	 * the lowered value is ours too, so a later splice-in brings it back
-	 * up.  An operator's setchannel value is kept in htlcmax_user, and
-	 * any other value isn't taken as ours. */
+	 * up.  An operator's setchannel value is kept in htlcmax_user. */
 	if (channel->inflight_cap_htlcmax) {
 		if (amount_msat_eq(old, *channel->inflight_cap_htlcmax))
 			*channel->inflight_cap_htlcmax = newmax;
@@ -663,6 +664,67 @@ void channel_htlcmax_lower(struct channel *channel, struct amount_msat newmax)
 		   && amount_msat_eq(old, *channel->inflight_cap_opening)) {
 		channel->inflight_cap_htlcmax
 			= tal_dup(channel, struct amount_msat, &newmax);
+	} else if (!channel->htlcmax_user
+		   && !amount_msat_eq(old, old_possible)
+		   && !amount_msat_eq(old, channel->peer->ld->config.htlc_maximum_msat)) {
+		/* Below what the channel could send, and not ours: a
+		 * setchannel value from before htlcmax_user was stored.  Keep
+		 * it as the operator's, so a splice-in brings it back to that
+		 * value, never above.  One held to what the channel could send
+		 * (equal to old_possible) follows it up again instead, and so
+		 * does one still at the config's htlc-maximum-msat.
+		 * A value lowered by a splice-out before this was tracked
+		 * (v26.06.10-blake2b.4) looks the same, so say so. */
+		channel->htlcmax_user = tal_dup(channel, struct amount_msat, &old);
+		log_unusual(channel->log,
+			    "splice: keeping htlc_maximum_msat %s as a setchannel"
+			    " value; if it was lowered by an earlier splice-out"
+			    " instead, run setchannel with the htlcmax you want",
+			    fmt_amount_msat(tmpctx, old));
+	}
+	channel->htlc_maximum_msat = newmax;
+}
+
+void channel_htlcmax_raise(struct channel *channel,
+			   struct amount_msat old_possible)
+{
+	struct lightningd *ld = channel->peer->ld;
+	struct amount_msat old = channel->htlc_maximum_msat;
+	struct amount_msat possible = htlc_max_possible_send(channel);
+	struct amount_msat newmax;
+
+	if (!amount_msat_greater(possible, old_possible))
+		return;
+
+	if (channel->htlcmax_user) {
+		/* The operator's value, as far as the channel can send it */
+		newmax = *channel->htlcmax_user;
+	} else if (amount_msat_eq(old, old_possible)) {
+		/* Held to what the channel could send before (say by the old
+		 * capacity minus reserve): it follows that up, as far as the
+		 * config's htlc-maximum-msat allows. */
+		newmax = ld->config.htlc_maximum_msat;
+	} else
+		return;
+	if (amount_msat_greater(newmax, possible))
+		newmax = possible;
+	if (!amount_msat_greater(newmax, old))
+		return;
+
+	log_info(channel->log,
+		 "splice: htlc_maximum_msat %s -> %s",
+		 fmt_amount_msat(tmpctx, old), fmt_amount_msat(tmpctx, newmax));
+	/* Keep track of whether it still follows the sending cap
+	 * (lightning-blake2b/bolts#20), as channel_htlcmax_lower() does. */
+	if (!channel->htlcmax_user) {
+		if (channel->inflight_cap_htlcmax) {
+			if (amount_msat_eq(old, *channel->inflight_cap_htlcmax))
+				*channel->inflight_cap_htlcmax = newmax;
+		} else if (channel->inflight_cap_opening
+			   && amount_msat_eq(old, *channel->inflight_cap_opening)) {
+			channel->inflight_cap_htlcmax
+				= tal_dup(channel, struct amount_msat, &newmax);
+		}
 	}
 	channel->htlc_maximum_msat = newmax;
 }
@@ -854,6 +916,7 @@ struct channel *new_channel(struct peer *peer, u64 dbid,
 	channel->inflight_cap_peer_bit = false;
 	channel->inflight_cap_htlcmax = NULL;
 	channel->htlcmax_user = NULL;
+	channel->htlcmax_raise_from = NULL;
 	channel->inflight_cap_conn = AMOUNT_MSAT(0);
 	channel->inflight_cap_conn_peer_bit = false;
 

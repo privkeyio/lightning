@@ -2471,6 +2471,9 @@ void update_channel_from_inflight(struct lightningd *ld,
 				  const struct channel_inflight *inflight,
 				  bool is_splice)
 {
+	/* What the channel could send before this funding */
+	struct amount_msat old_possible = htlc_max_possible_send(channel);
+
 	channel->funding = inflight->funding->outpoint;
 	channel->funding_sats = inflight->funding->total_funds;
 
@@ -2561,7 +2564,16 @@ void update_channel_from_inflight(struct lightningd *ld,
 	 * peers refuse that channel_update. */
 	if (amount_msat_greater(channel->htlc_maximum_msat,
 				htlc_max_possible_send(channel)))
-		channel_htlcmax_lower(channel, htlc_max_possible_send(channel));
+		channel_htlcmax_lower(channel, htlc_max_possible_send(channel),
+				      old_possible);
+	else if (is_splice) {
+		/* Raised once the new scid is in place (change_scid()): BOLT #7
+		 * bounds it by the capacity of the scid it's sent for, and a
+		 * channel_update for the old scid can still go out first. */
+		tal_free(channel->htlcmax_raise_from);
+		channel->htlcmax_raise_from
+			= tal_dup(channel, struct amount_msat, &old_possible);
+	}
 
 	wallet_channel_save(ld->wallet, channel);
 }

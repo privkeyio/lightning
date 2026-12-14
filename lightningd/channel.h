@@ -393,6 +393,10 @@ struct channel {
 	/* The htlc_maximum_msat the operator set with setchannel (NULL:
 	 * never set): the sending cap bounds it, but doesn't replace it. */
 	struct amount_msat *htlcmax_user;
+	/* Memory only: what the channel could send before the splice that is
+	 * locking (NULL: none).  The raise waits for the new scid, so no
+	 * channel_update for the old scid goes above the old capacity. */
+	struct amount_msat *htlcmax_raise_from;
 	/* Memory only: the sending cap taken for this connection, and
 	 * whether the peer set option_splice_inflight_cap on it (0 / false
 	 * when not connected). */
@@ -1015,8 +1019,15 @@ bool channel_end_reserve_leniency(struct channel *channel);
  * channel opening. */
 struct amount_msat channel_inflight_cap_opening(const struct channel *channel);
 /* Lower htlc_maximum_msat to newmax (say after a splice-out), keeping
- * track of whether it still follows the sending cap. */
-void channel_htlcmax_lower(struct channel *channel, struct amount_msat newmax);
+ * track of whether it still follows the sending cap, or was the
+ * operator's (old_possible: what the channel could send before). */
+void channel_htlcmax_lower(struct channel *channel, struct amount_msat newmax,
+			   struct amount_msat old_possible);
+/* After a splice locks: if htlc_maximum_msat was held to what the channel
+ * could send before (old_possible), or the operator set it with setchannel,
+ * raise it as far as the channel can now send. */
+void channel_htlcmax_raise(struct channel *channel,
+			   struct amount_msat old_possible);
 
 
 /* Our sending cap: the most our offered HTLCs may total, as taken at the
