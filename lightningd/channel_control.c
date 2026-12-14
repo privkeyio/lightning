@@ -406,6 +406,11 @@ static void handle_splice_abort(struct lightningd *ld,
 
 	if (peer_start_channeld(channel, pfd, NULL, false)) {
 		connectd_connect_subd(peer, &channel->cid, other_fd);
+		/* If max-independent-secrets was reached while the splice was
+		 * pending, its close waited for the splice; with the splice
+		 * gone it can start now, rather than at the next
+		 * revocation. */
+		check_independent_secrets_cap(channel);
 	} else {
 		log_info(channel->log, "peer_start_channeld failed");
 		close(other_fd);
@@ -1358,11 +1363,23 @@ static void handle_peer_splice_locked(struct channel *channel, const u8 *msg)
 	else
 		lockin_complete(channel, CHANNELD_AWAITING_SPLICE);
 
+	/* If max-independent-secrets was reached while the splice was
+	 * pending, the mutual close we held back can start now.  Start it
+	 * before we reply: channeld, waiting for the reply, then handles the
+	 * shutdown request before anything else the peer sends, such as a
+	 * new splice, which it refuses.  The backstop, which can free the
+	 * channel, waits until after the reply. */
+	if (channel_type_has(channel->type, OPT_INDEPENDENT_SECRETS))
+		start_independent_secrets_close(channel);
+
 	/* channeld waits for this before it reads anything else from the
 	 * peer. */
 	if (channel->owner)
 		subd_send_msg(channel->owner,
 			      take(towire_channeld_got_splice_locked_reply(NULL)));
+
+	if (channel_type_has(channel->type, OPT_INDEPENDENT_SECRETS))
+		check_independent_secrets_cap(channel);
 }
 
 /* We were informed by channeld that channel is ready (reached mindepth) */

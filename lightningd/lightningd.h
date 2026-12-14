@@ -438,6 +438,13 @@ struct lightningd {
 	/* ...even on channels without the add-on, to show they fail. */
 	bool dev_independent_secrets_any_channel;
 
+	/* On an option_independent_secrets channel, how many of the peer's
+	 * secrets we store one by one before we close it (0: no limit). */
+	u64 max_independent_secrets;
+	/* How long the mutual close we start at that limit may take before
+	 * we close the channel unilaterally, in seconds. */
+	u32 dev_independent_secrets_close_timeout;
+
 	/* Tell connectd not to talk after handshake */
 	bool dev_handshake_no_reply;
 

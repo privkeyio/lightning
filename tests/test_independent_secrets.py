@@ -17,8 +17,10 @@ from utils import (
     expected_peer_features
 )
 
+from pathlib import Path
 import os
 import pytest
+import re
 import time
 
 
@@ -53,6 +55,15 @@ def stored_secrets(node):
     order: those from the first which didn't fit the shachain."""
     return [r['commitnum'] for r in node.db_query(
         'SELECT commitnum FROM channel_revocation_secrets ORDER BY commitnum;')]
+
+
+def wait_for_closed_onchain(node, peer, bitcoind):
+    """node failed the channel and broadcast its commitment, and sent peer
+    an error.  peer then fails the channel too, and its commitment may reach
+    the mempool before node's: wait for either to confirm."""
+    bitcoind.generate_block(1, wait_for_mempool=1)
+    wait_for(lambda: only_one(node.rpc.listpeerchannels(peer.info['id'])['channels'])['state']
+             == 'ONCHAIN')
 
 
 def reported_stored(node, peer):
@@ -344,6 +355,119 @@ def test_independent_secrets_sender_needs_the_add_on(node_factory):
     # With a peer that has it, the add-on joins, so it opens.
     l1.rpc.fundchannel(l3.info['id'], 10**6)
     assert has_independent_secrets(l1, l3)
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+def test_independent_secrets_cap(node_factory, bitcoind):
+    """Once a channel stores max-independent-secrets of the peer's secrets,
+    we start a mutual close, after a warning at 90%.  A payment from l1
+    revokes two of its commitments, and l2 stores those from commitment 1 on,
+    so after n payments it stores 2n - 1."""
+    l1, l2 = node_factory.line_graph(2, opts=[SENDER,
+                                              {**ON, 'max-independent-secrets': 20}])
+    assert l2.rpc.listconfigs()['configs']['max-independent-secrets']['value_int'] == 20
+    assert l1.rpc.listconfigs()['configs']['max-independent-secrets']['value_int'] == 1000000
+    # Below what BOLT 3 recommends, so we say so at startup.
+    assert l2.daemon.is_in_log(r'max-independent-secrets=20 is below 1,000,000,'
+                               r' the lowest limit BOLT 3 recommends: an honest peer'
+                               r' may reach it, and have its channel closed'
+                               r' unilaterally once it has us store another 2')
+    assert not l1.daemon.is_in_log(r'is below 1,000,000')
+
+    for _ in range(10):
+        l1.pay(l2, 10_000_000)
+    settle(l1, l2)
+    assert reported_stored(l2, l1) == 19
+    # Once, at 18.
+    l2.daemon.wait_for_log(r'Stored 18 of the peer.s per-commitment secrets:'
+                           r' at max-independent-secrets=20 we will close the channel')
+    assert not l2.daemon.is_in_log(r'Stored 19 of the peer.s per-commitment secrets:')
+    assert only_one(l2.rpc.listpeerchannels()['channels'])['state'] == 'CHANNELD_NORMAL'
+
+    # The 20th starts the close, and the payment in flight still completes:
+    # settling it stores one more, within the 10% we allow for that.
+    l1.pay(l2, 10_000_000)
+    l2.daemon.wait_for_logs([r'Stored 20 of the peer.s per-commitment secrets,'
+                             r' max-independent-secrets=20: closing the channel',
+                             r'State changed from CHANNELD_NORMAL to CHANNELD_SHUTTING_DOWN'])
+    bitcoind.generate_block(1, wait_for_mempool=1)
+    for n in (l1, l2):
+        wait_for(lambda: only_one(n.rpc.listpeerchannels()['channels'])['state'] == 'ONCHAIN')
+    closed = only_one(l2.rpc.listpeerchannels()['channels'])
+    assert closed['independent_secrets_stored'] == 21
+    assert 'Reached max-independent-secrets' in [s['message'] for s in closed['state_changes']]
+    assert not l2.daemon.is_in_log('closing it unilaterally')
+
+
+def test_independent_secrets_cap_unilateral(node_factory, bitcoind, executor):
+    """A peer which keeps a closing channel updating has it closed
+    unilaterally once we store 10% more than max-independent-secrets (at
+    least one more).  With a cap of 10, settling the payment in flight when
+    the close starts is already one too many."""
+    l1, l2 = node_factory.line_graph(2, opts=[{**SENDER, 'may_reconnect': True},
+                                              {**ON, 'max-independent-secrets': 10,
+                                               'may_reconnect': True}])
+    for _ in range(5):
+        l1.pay(l2, 10_000_000)
+    settle(l1, l2)
+    assert reported_stored(l2, l1) == 9
+
+    # It never settles cleanly: the channel closes with it on.
+    inv = l2.rpc.invoice(10_000_000, 'last', 'last')['bolt11']
+    executor.submit(l1.rpc.xpay, inv)
+    l2.daemon.wait_for_logs([r'Stored 10 of the peer.s per-commitment secrets,'
+                             r' max-independent-secrets=10: closing the channel',
+                             r'Stored 11 of the peer.s per-commitment secrets,'
+                             r' max-independent-secrets=10, and the channel still'
+                             r" isn't closed: closing it unilaterally"])
+    wait_for_closed_onchain(l2, l1, bitcoind)
+    closed = only_one(l2.rpc.listpeerchannels()['channels'])
+    assert 'Stored too many per-commitment secrets' in [s['message'] for s in closed['state_changes']]
+
+
+def test_independent_secrets_cap_withheld(node_factory, bitcoind, executor):
+    """The backstop on a channel whose funding we withheld: failing it
+    forgets the channel outright (there is nothing to broadcast), so nothing
+    may touch it afterwards.  It stays forgotten across a restart."""
+    plugin_path = Path(__file__).parent / "plugins" / "zeroconf-selective.py"
+    l1, l2 = node_factory.get_nodes(2, opts=[{**ON, 'max-independent-secrets': 10,
+                                              'may_reconnect': True},
+                                             {**SENDER, 'plugin': str(plugin_path),
+                                              'zeroconf_allow': 'any',
+                                              'may_reconnect': True}])
+    l1.fundwallet(10**7)
+    l1.connect(l2)
+    amount = 1000000
+    funding_addr = l1.rpc.fundchannel_start(l2.info['id'], f"{amount}sat", mindepth=0)['funding_address']
+    psbt = l1.rpc.fundpsbt(amount, "1000perkw", 1000, excess_as_change=True)['psbt']
+    psbt = l1.rpc.addpsbtoutput(amount, psbt, destination=funding_addr)['psbt']
+    assert l1.rpc.fundchannel_complete(l2.info['id'], psbt, withhold=True)['commitments_secured']
+    assert only_one(l1.rpc.listpeerchannels()['channels'])['funding']['withheld'] is True
+    assert has_independent_secrets(l1, l2)
+    wait_for(lambda: 'remote' in only_one(l1.rpc.listpeerchannels()['channels'])['updates'])
+
+    # A payment has l2 revoke two commitments, and l1 stores those from
+    # commitment 1 on.
+    for i in range(5):
+        l1.rpc.xpay(l2.rpc.invoice(10_000_000, f'w{i}', f'w{i}')['bolt11'])
+    settle(l1, l2)
+    assert reported_stored(l1, l2) == 9
+
+    # The 10th starts the close, and settling the payment in flight is one
+    # too many: the channel is failed, and as it was withheld, forgotten.
+    inv = l2.rpc.invoice(10_000_000, 'last', 'last')['bolt11']
+    executor.submit(l1.rpc.xpay, inv)
+    l1.daemon.wait_for_logs([r'Stored 10 of the peer.s per-commitment secrets,'
+                             r' max-independent-secrets=10: closing the channel',
+                             r"and the channel still isn't closed: closing it unilaterally",
+                             r'Withheld channel: not sending a close transaction'])
+    wait_for(lambda: l1.rpc.listpeerchannels()['channels'] == [])
+    assert bitcoind.rpc.getrawmempool() == []
+
+    # Nothing wrote the forgotten channel back.
+    l1.restart()
+    assert l1.rpc.listpeerchannels()['channels'] == []
 
 
 def test_independent_secrets_refused_options(node_factory):
@@ -648,6 +772,253 @@ def test_independent_secrets_pruned_in_batches(node_factory, bitcoind):
     assert max(pruned()) == 3
 
 
+def test_independent_secrets_cap_lowered(node_factory, bitcoind):
+    """A limit lowered below what a channel already stores starts a mutual
+    close at the channel's next update, and the 10% we allow before closing
+    unilaterally counts from there, so the payment in flight still settles."""
+    l1, l2 = node_factory.line_graph(2, opts=[{**SENDER, 'may_reconnect': True},
+                                              {**ON, 'may_reconnect': True}])
+    for _ in range(15):
+        l1.pay(l2, 10_000_000)
+    settle(l1, l2)
+    assert reported_stored(l2, l1) == 29
+
+    l2.stop()
+    l2.daemon.opts['max-independent-secrets'] = 20
+    l2.start()
+    for n, peer in ((l1, l2), (l2, l1)):
+        wait_for(lambda: only_one(n.rpc.listpeerchannels(peer.info['id'])['channels'])['peer_connected'])
+        wait_for(lambda: only_one(n.rpc.listpeerchannels(peer.info['id'])['channels'])['state'] == 'CHANNELD_NORMAL')
+
+    # 30 starts the close, and settling the payment stores 31: within the
+    # slack of 2, counted from 30 rather than from 20.
+    l1.pay(l2, 10_000_000)
+    l2.daemon.wait_for_logs([r'Stored 30 of the peer.s per-commitment secrets,'
+                             r' max-independent-secrets=20: closing the channel',
+                             r'State changed from CHANNELD_NORMAL to CHANNELD_SHUTTING_DOWN'])
+    bitcoind.generate_block(1, wait_for_mempool=1)
+    for n in (l1, l2):
+        wait_for(lambda: only_one(n.rpc.listpeerchannels()['channels'])['state'] == 'ONCHAIN')
+    assert only_one(l2.rpc.listpeerchannels()['channels'])['independent_secrets_stored'] == 31
+    assert not l2.daemon.is_in_log('closing it unilaterally')
+
+
+def test_independent_secrets_cap_close_timeout(node_factory, executor):
+    """If the mutual close started at the limit doesn't finish in time, we
+    close the channel unilaterally, as `close` does.  Here the peer
+    disconnects rather than answer our shutdown, and doesn't come back."""
+    l1, l2 = node_factory.line_graph(2, opts=[{**SENDER, 'may_reconnect': True,
+                                               'dev-no-reconnect': None,
+                                               'disconnect': ['-WIRE_SHUTDOWN']},
+                                              {**ON, 'max-independent-secrets': 20,
+                                               'dev-independent-secrets-close-timeout': 10,
+                                               'may_reconnect': True,
+                                               'dev-no-reconnect': None}])
+    for _ in range(10):
+        l1.pay(l2, 10_000_000)
+    settle(l1, l2)
+    assert reported_stored(l2, l1) == 19
+
+    # It never settles: the peer is gone.
+    executor.submit(l1.pay, l2, 10_000_000)
+    l2.daemon.wait_for_logs([r'Stored 20 of the peer.s per-commitment secrets,'
+                             r' max-independent-secrets=20: closing the channel',
+                             r'The mutual close started at max-independent-secrets'
+                             r" hasn't finished in 10 seconds: closing the channel"
+                             r' unilaterally'])
+    l2.wait_for_channel_onchain(l1.info['id'])
+    closed = only_one(l2.rpc.listpeerchannels()['channels'])
+    assert 'Mutual close at max-independent-secrets timed out' in [s['message'] for s in closed['state_changes']]
+
+
+@pytest.mark.openchannel('v2')
+def test_independent_secrets_cap_lease(node_factory, bitcoind, executor):
+    """We don't start a mutual close of a channel the peer leased from us
+    before the lease expires, but the backstop still applies: once the peer
+    has made us store 10% more than the limit, we close unilaterally."""
+    lease = {'funder-policy': 'match', 'funder-policy-mod': 100,
+             'lease-fee-base-sat': '100sat', 'lease-fee-basis': 100,
+             'may_reconnect': True}
+    l1, l2 = node_factory.get_nodes(2, opts=[{**SENDER, **lease},
+                                             {**ON, **lease, 'max-independent-secrets': 10}])
+    amount = 500000
+    l1.fundwallet(20000000)
+    l2.fundwallet(20000000)
+    l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+    rates = l1.rpc.dev_queryrates(l2.info['id'], amount, amount)
+    # l1 leases a channel from l2.
+    l1.rpc.fundchannel(l2.info['id'], amount, request_amt=amount,
+                       feerate='2000perkw', compact_lease=rates['compact_lease'])
+    bitcoind.generate_block(6)
+    for n, peer in ((l1, l2), (l2, l1)):
+        wait_for(lambda: only_one(n.rpc.listpeerchannels(peer.info['id'])['channels'])['state'] == 'CHANNELD_NORMAL')
+    assert has_independent_secrets(l2, l1)
+
+    # On this dual-funded channel, l2 stores 2n of l1's secrets after n
+    # payments.
+    for _ in range(4):
+        l1.pay(l2, 10_000_000)
+    settle(l1, l2)
+    assert reported_stored(l2, l1) == 8
+
+    # 10 reaches the limit, but the lease holds off the close.
+    l1.pay(l2, 10_000_000)
+    settle(l1, l2)
+    l2.daemon.wait_for_log(r'Reached max-independent-secrets=10, but the peer'
+                           r' leased this channel until block [0-9]+: closing'
+                           r' after that, or unilaterally if it has us store'
+                           r' another 1 first')
+    assert reported_stored(l2, l1) == 10
+    assert only_one(l2.rpc.listpeerchannels()['channels'])['state'] == 'CHANNELD_NORMAL'
+
+    # With a limit of 10 the slack is 1, so the next one closes it.
+    executor.submit(l1.pay, l2, 10_000_000)
+    l2.daemon.wait_for_log(r'Stored 11 of the peer.s per-commitment secrets,'
+                           r' max-independent-secrets=10, and the channel still'
+                           r" isn't closed: closing it unilaterally")
+    assert not l2.daemon.is_in_log(r'max-independent-secrets=10: closing the channel')
+    wait_for_closed_onchain(l2, l1, bitcoind)
+
+
+def test_independent_secrets_cap_close_restart(node_factory, executor):
+    """A restart resets neither the backstop nor the timeout of the mutual
+    close we started at the limit: we save how many we stored when it
+    started, and when it started is in the channel's state changes."""
+    l1, l2 = node_factory.line_graph(2, opts=[{**SENDER, 'may_reconnect': True,
+                                               'dev-no-reconnect': None,
+                                               'disconnect': ['-WIRE_SHUTDOWN']},
+                                              {**ON, 'max-independent-secrets': 20,
+                                               'dev-independent-secrets-close-timeout': 30,
+                                               'may_reconnect': True,
+                                               'dev-no-reconnect': None}])
+    for _ in range(10):
+        l1.pay(l2, 10_000_000)
+    settle(l1, l2)
+    executor.submit(l1.pay, l2, 10_000_000)
+    l2.daemon.wait_for_log(r'Stored 20 of the peer.s per-commitment secrets,'
+                           r' max-independent-secrets=20: closing the channel')
+    assert only_one(l2.db_query('SELECT independent_secrets_close_at FROM channels'))['independent_secrets_close_at'] == 20
+
+    time.sleep(10)
+    l2.daemon.logs_catchup()
+    start = len(l2.daemon.logs)
+    l2.restart()
+    # Logged while starting up, before the log search begins.
+    line = l2.daemon.is_in_log(r'The mutual close started at max-independent-secrets'
+                               r' has [0-9]+ seconds left', start=start)
+    assert int(re.search(r'has ([0-9]+) seconds left', line).group(1)) <= 20
+    # So can this be, on a slow machine (valgrind).
+    wait_for(lambda: l2.daemon.is_in_log(r"hasn't finished in 30 seconds: closing the"
+                                         r" channel unilaterally", start=start))
+    l2.wait_for_channel_onchain(l1.info['id'])
+
+
+@pytest.mark.parametrize("how", ["overdue", "clock_back"])
+def test_independent_secrets_cap_close_restart_late(node_factory, executor, how):
+    """After a restart, the mutual close we started at the limit gets a
+    tenth of its timeout, up to 10 minutes (so 10 minutes by default), to
+    finish, even if we were down for longer than the whole timeout, so the
+    peer can reconnect;
+    and a clock which has gone back counts as no time having passed."""
+    l1, l2 = node_factory.line_graph(2, opts=[{**SENDER, 'may_reconnect': True,
+                                               'dev-no-reconnect': None,
+                                               'disconnect': ['-WIRE_SHUTDOWN']},
+                                              {**ON, 'max-independent-secrets': 20,
+                                               'dev-independent-secrets-close-timeout': 30,
+                                               'may_reconnect': True,
+                                               'dev-no-reconnect': None}])
+    for _ in range(10):
+        l1.pay(l2, 10_000_000)
+    settle(l1, l2)
+    executor.submit(l1.pay, l2, 10_000_000)
+    l2.daemon.wait_for_log(r'Stored 20 of the peer.s per-commitment secrets,'
+                           r' max-independent-secrets=20: closing the channel')
+
+    l2.daemon.logs_catchup()
+    start = len(l2.daemon.logs)
+    l2.stop()
+    if how == "overdue":
+        time.sleep(32)
+        expect = 3
+    else:
+        l2.daemon.env['CLN_DEV_SET_TIME'] = str(int(time.time()) - 3600)
+        expect = 30
+    l2.start()
+    assert l2.daemon.is_in_log(r'The mutual close started at max-independent-secrets'
+                               r' has {} seconds left'.format(expect), start=start)
+    # With 3 seconds left, a slow start (valgrind) can log this before the
+    # log search begins, so look from the restart.
+    wait_for(lambda: l2.daemon.is_in_log(r"hasn't finished in 30 seconds: closing the"
+                                         r" channel unilaterally", start=start))
+    l2.wait_for_channel_onchain(l1.info['id'])
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+def test_independent_secrets_cap_lowered_during_splice(node_factory, bitcoind):
+    """A limit lowered below what a channel stores while it can't close
+    mutually (here, a splice is pending) counts the backstop from where the
+    channel first reached it, rather than failing the channel at its next
+    update; the mutual close starts once the splice locks."""
+    l1, l2 = node_factory.line_graph(2, fundamount=1000000,
+                                     wait_for_announce=True,
+                                     opts=[{**ON, 'may_reconnect': True},
+                                           {**SENDER, 'may_reconnect': True}])
+    while (reported_stored(l1, l2) or 0) < 29:
+        pay_direct(l1, l2, 10_000_000)
+        settle(l1, l2)
+    assert reported_stored(l1, l2) == 29
+
+    splice_txid = splice_in(l1, l2)
+    l1.stop()
+    l1.daemon.opts['max-independent-secrets'] = 20
+    l1.start()
+    wait_for(lambda: only_one(l1.rpc.listpeers()['peers'])['connected'])
+    wait_for(lambda: only_one(l1.rpc.listpeerchannels()['channels'])['peer_connected'])
+
+    # Two more: the first finds the limit reached, and the slack (2) counts
+    # from there.
+    pay_direct(l1, l2, 10_000_000)
+    settle(l1, l2)
+    assert reported_stored(l1, l2) == 31
+    l1.daemon.wait_for_log('Reached max-independent-secrets=20, but a splice is pending')
+    assert only_one(l1.rpc.listpeerchannels()['channels'])['state'] == 'CHANNELD_AWAITING_SPLICE'
+    assert not l1.daemon.is_in_log('closing it unilaterally')
+
+    bitcoind.generate_block(6, wait_for_mempool=splice_txid)
+    l1.daemon.wait_for_logs([r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL',
+                             r'max-independent-secrets=20: closing the channel'])
+    l1.daemon.wait_for_log(r'to CLOSINGD_COMPLETE')
+    assert not l1.daemon.is_in_log('closing it unilaterally')
+
+
+def test_independent_secrets_cap_not_our_close(node_factory, executor):
+    """Only a close we started at the limit is timed out by it.  Here the
+    user closes the channel with no timeout while the peer is away, and the
+    limit is lowered below what the channel stores before a restart: the
+    close keeps waiting."""
+    l1, l2 = node_factory.line_graph(2, opts=[{**SENDER, 'may_reconnect': True},
+                                              {**ON, 'may_reconnect': True,
+                                               'dev-no-reconnect': None,
+                                               'dev-independent-secrets-close-timeout': 5}])
+    for _ in range(5):
+        l1.pay(l2, 10_000_000)
+    settle(l1, l2)
+    assert reported_stored(l2, l1) == 9
+
+    l1.stop()
+    executor.submit(l2.rpc.close, l1.info['id'], 0)
+    wait_for(lambda: only_one(l2.rpc.listpeerchannels()['channels'])['state'] == 'CHANNELD_SHUTTING_DOWN')
+
+    l2.stop()
+    l2.daemon.opts['max-independent-secrets'] = 5
+    l2.start()
+    time.sleep(10)
+    assert only_one(l2.rpc.listpeerchannels()['channels'])['state'] == 'CHANNELD_SHUTTING_DOWN'
+    assert not l2.daemon.is_in_log('seconds left')
+    assert not l2.daemon.is_in_log('closing the channel unilaterally')
+
+
 @pytest.mark.parametrize("offered", [True, False])
 def test_independent_secrets_even_bit_in_init(node_factory, offered):
     """lightning-blake2b/bolts#17, BOLT 3: a receiver of bit 266 in init MUST
@@ -699,6 +1070,14 @@ def splice_in(l1, l2, amount=100000):
     for n in (l1, l2):
         n.daemon.wait_for_log(r'CHANNELD_NORMAL to CHANNELD_AWAITING_SPLICE')
     return result['txid']
+
+
+def closed_on(bitcoind):
+    """The funding transaction whose output the last block's one
+    transaction spends: what a mutual close just mined closed."""
+    block = bitcoind.rpc.getblock(bitcoind.rpc.getbestblockhash(), 2)
+    close = only_one(block['tx'][1:])
+    return only_one(close['vin'])['txid']
 
 
 @pytest.mark.openchannel('v1')
@@ -768,3 +1147,229 @@ def test_independent_secrets_penalty_spliced(node_factory, bitcoind, locked):
 
     bitcoind.generate_block(1, wait_for_mempool=txid)
     l2.daemon.wait_for_log(r'Resolved THEIR_REVOKED_UNILATERAL/DELAYED_CHEAT_OUTPUT_TO_THEM by our proposal OUR_PENALTY_TX')
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+def test_independent_secrets_cap_during_splice(node_factory, bitcoind):
+    """Reaching max-independent-secrets while a splice is pending doesn't
+    send shutdown, which BOLT 2 doesn't allow then: the mutual close starts
+    once the splice locks."""
+    l1, l2 = node_factory.line_graph(2, fundamount=1000000,
+                                     wait_for_announce=True,
+                                     opts=[{**ON, 'max-independent-secrets': 20},
+                                           SENDER])
+    splice_txid = splice_in(l1, l2)
+
+    # Each payment has l2 revoke a commitment or two.
+    while (reported_stored(l1, l2) or 0) < 20:
+        pay_direct(l1, l2, 10_000_000)
+        settle(l1, l2)
+    # Within the backstop's 10% (2 here).
+    assert reported_stored(l1, l2) < 22
+
+    l1.daemon.wait_for_log('Reached max-independent-secrets=20, but a splice'
+                           ' is pending')
+    chan = only_one(l1.rpc.listpeerchannels(l2.info['id'])['channels'])
+    assert chan['state'] == 'CHANNELD_AWAITING_SPLICE'
+    assert not l1.daemon.is_in_log('closing the channel')
+
+    bitcoind.generate_block(6, wait_for_mempool=splice_txid)
+    l1.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
+    l1.daemon.wait_for_logs([r'CHANNELD_NORMAL to CHANNELD_SHUTTING_DOWN',
+                             r'max-independent-secrets=20: closing the channel'])
+    l1.daemon.wait_for_log(r'to CLOSINGD_COMPLETE')
+    bitcoind.generate_block(1, wait_for_mempool=1)
+    l1.daemon.wait_for_log(r'to ONCHAIN')
+    assert not l1.daemon.is_in_log('closing it unilaterally')
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+def test_independent_secrets_cap_splice_aborted(node_factory, bitcoind):
+    """An aborted splice has the limit checked again, so a close it held up
+    starts straight away rather than at the next revocation.  Here the limit
+    was lowered while l1 was down, so nothing has checked it when l1 starts a
+    splice and aborts it."""
+    l1, l2 = node_factory.line_graph(2, fundamount=1000000,
+                                     wait_for_announce=True,
+                                     opts=[{**ON, 'may_reconnect': True},
+                                           {**SENDER, 'may_reconnect': True}])
+    chan_id = l1.get_channel_id(l2)
+    while (reported_stored(l1, l2) or 0) < 21:
+        pay_direct(l1, l2, 10_000_000)
+        settle(l1, l2)
+
+    l1.stop()
+    l1.daemon.opts['max-independent-secrets'] = 20
+    l1.start()
+    wait_for(lambda: only_one(l1.rpc.listpeerchannels()['channels'])['peer_connected'])
+    assert not l1.daemon.is_in_log('closing the channel')
+
+    funds = l1.rpc.fundpsbt("111722sat", 0, 0, excess_as_change=True)
+    l1.rpc.splice_init(chan_id, 100000, funds['psbt'])
+    l1.rpc.abort_channels([chan_id])
+    l1.daemon.wait_for_logs([r'Restarting channeld after tx_abort on CHANNELD_NORMAL',
+                             r'max-independent-secrets=20: closing the channel',
+                             r'CHANNELD_NORMAL to CHANNELD_SHUTTING_DOWN'])
+    l1.daemon.wait_for_log(r'to CLOSINGD_COMPLETE')
+    assert not l1.daemon.is_in_log('closing it unilaterally')
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+def test_independent_secrets_cap_splice_rbf_aborted(node_factory, bitcoind):
+    """Aborting an RBF attempt drops only the attempt: the splice it would
+    have replaced is still pending, so a close waiting at the limit keeps
+    waiting until that splice locks."""
+    l1, l2 = node_factory.line_graph(2, fundamount=1000000,
+                                     wait_for_announce=True,
+                                     opts=[{**ON, 'max-independent-secrets': 20},
+                                           SENDER])
+    chan_id = l1.get_channel_id(l2)
+    # A second confirmed output, to fund the RBF attempt with.
+    l1.fundwallet(200000)
+    splice_txid = splice_in(l1, l2)
+    while (reported_stored(l1, l2) or 0) < 20:
+        pay_direct(l1, l2, 10_000_000)
+        settle(l1, l2)
+    l1.daemon.wait_for_log('Reached max-independent-secrets=20, but a splice'
+                           ' is pending')
+
+    funds = l1.rpc.fundpsbt("109000sat", 0, 0, excess_as_change=True)
+    l1.rpc.splice_init(chan_id, 100000, funds['psbt'])
+    l2.daemon.wait_for_log(r'peer_in WIRE_TX_INIT_RBF')
+    l1.rpc.abort_channels([chan_id])
+    l1.daemon.wait_for_log(r'Restarting channeld after tx_abort on CHANNELD_AWAITING_SPLICE')
+    l1.rpc.unreserveinputs(funds['psbt'])
+
+    wait_for(lambda: only_one(l1.rpc.listpeerchannels()['channels'])['peer_connected'])
+    chan = only_one(l1.rpc.listpeerchannels()['channels'])
+    assert chan['state'] == 'CHANNELD_AWAITING_SPLICE'
+    assert [i['funding_txid'] for i in chan['inflight']] == [splice_txid]
+    assert not l1.daemon.is_in_log('closing the channel')
+
+    bitcoind.generate_block(6, wait_for_mempool=splice_txid)
+    l1.daemon.wait_for_logs([r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL',
+                             r'max-independent-secrets=20: closing the channel'])
+    l1.daemon.wait_for_log(r'to CLOSINGD_COMPLETE')
+    assert not l1.daemon.is_in_log('closing it unilaterally')
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+def test_independent_secrets_cap_refuses_splice(node_factory, bitcoind, executor):
+    """A peer that starts a splice just as a revocation reaches
+    max-independent-secrets has it refused: BOLT 2 doesn't allow the
+    shutdown we're about to send while a splice is unlocked.  The close
+    then completes on the funding we had.  (commit-time on l1 holds its
+    shutdown back, so the peer's stfu comes first.)  It checks what
+    happens rather than the order of channeld's messages."""
+    l1, l2 = node_factory.line_graph(2, fundamount=1000000,
+                                     wait_for_announce=True,
+                                     opts=[{**ON, 'may_reconnect': True,
+                                            'max-independent-secrets': 11,
+                                            'commit-time': 4000,
+                                            'allow_warning': True},
+                                           {**SENDER, 'may_reconnect': True,
+                                            'allow_warning': True}])
+    l2.fundwallet(500000)
+    while (reported_stored(l1, l2) or 0) < 9:
+        l1.pay(l2, 10_000_000)
+        settle(l1, l2)
+    assert reported_stored(l1, l2) == 9
+    funding_txid = only_one(l1.rpc.listpeerchannels(l2.info['id'])['channels'])['funding_txid']
+
+    # l2 asks to splice as soon as it has fulfilled this payment, so its
+    # stfu follows the revoke_and_ack that reaches the limit.
+    chan_id = l2.get_channel_id(l1)
+    funds = l2.rpc.fundpsbt("111722sat", 0, 0, excess_as_change=True)
+    l1.daemon.logs_catchup()
+    start = len(l1.daemon.logs)
+    l2.daemon.logs_catchup()
+    l2.daemon.logsearch_start = len(l2.daemon.logs)
+    fut = executor.submit(l1.pay, l2, 10_000_000)
+    l2.daemon.wait_for_log('peer_out WIRE_UPDATE_FULFILL_HTLC')
+    # The splice_init command doesn't return once the peer disconnects, so
+    # we don't wait for it.
+    executor.submit(l2.rpc.splice_init, chan_id, 100000, funds['psbt'])
+    fut.result(TIMEOUT)
+
+    l1.daemon.wait_for_logs([r'max-independent-secrets=11: closing the channel',
+                             r'peer_in WIRE_STFU',
+                             r'Splice refused: the channel is closing'])
+    l2.daemon.wait_for_log(r'Received WARNING .*Splice refused: the channel is closing')
+    for n in (l1, l2):
+        n.daemon.wait_for_log(r'to CLOSINGD_COMPLETE')
+    bitcoind.generate_block(1, wait_for_mempool=1)
+    l1.daemon.wait_for_log(r'to ONCHAIN')
+    # The close spent the funding we had: no splice was agreed.
+    assert closed_on(bitcoind) == funding_txid
+    assert not l1.daemon.is_in_log(r'peer_out WIRE_SPLICE_ACK')
+    # l1 signed no splice either.
+    assert not l1.daemon.is_in_log(r'Watching splice inflight', start=start)
+    assert not l1.daemon.is_in_log('closing it unilaterally')
+
+
+@pytest.mark.skipif(os.getenv('TEST_DB_PROVIDER', 'sqlite3') != 'sqlite3',
+                    reason="Only sqlite3 implements the db_write_hook currently")
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+def test_independent_secrets_cap_refuses_splice_at_lock(node_factory, bitcoind, executor):
+    """The same when the close starts at a splice lock, having waited for
+    it: a peer that starts a new splice as soon as the splice locks has it
+    refused, and the close completes on the funding that locked.  The
+    plugin holds l1's lightningd at the lock, as a slow disk or a backup
+    plugin would, so the peer's new splice reaches channeld before
+    lightningd has handled the lock: channeld waits for it."""
+    stall = str(Path(__file__).parent / 'plugins' / 'dbwrite_stall.py')
+    l1, l2 = node_factory.line_graph(2, fundamount=1000000,
+                                     announce_channels=False,
+                                     opts=[{**ON, 'max-independent-secrets': 20,
+                                            'may_reconnect': True,
+                                            'allow_warning': True,
+                                            'plugin': stall},
+                                           {**SENDER, 'may_reconnect': True,
+                                            'allow_warning': True}])
+    l2.fundwallet(500000)
+    splice_txid = splice_in(l1, l2)
+    while (reported_stored(l1, l2) or 0) < 20:
+        pay_direct(l1, l2, 10_000_000)
+        settle(l1, l2)
+    l1.daemon.wait_for_log('Reached max-independent-secrets=20, but a splice'
+                           ' is pending')
+
+    chan_id = l2.get_channel_id(l1)
+    funds = l2.rpc.fundpsbt("111722sat", 0, 0, excess_as_change=True)
+    l1.rpc.call('dbwrite-stall-arm', {'pattern': 'DELETE FROM channel_funding_inflights',
+                                      'delay': 8})
+    l1.daemon.logs_catchup()
+    start = len(l1.daemon.logs)
+
+    bitcoind.generate_block(6, wait_for_mempool=splice_txid)
+    l2.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
+    l1.daemon.wait_for_log(r'dbwrite-stall: stalling')
+    # l2 starts a new splice while l1's lightningd is still handling the
+    # lock.  splice_init doesn't return once the peer disconnects, so we
+    # don't wait for it.
+    executor.submit(l2.rpc.splice_init, chan_id, 100000, funds['psbt'])
+
+    # The close started at the lock, before the stall.
+    l1.daemon.wait_for_log(r'dbwrite-stall: done')
+    assert l1.daemon.is_in_log(r'max-independent-secrets=20: closing the channel',
+                               start=start)
+    # The new splice is refused, not accepted (or, if l2's stfu came after
+    # our shutdown, l2 cancels it) ...
+    wait_for(lambda: l1.daemon.is_in_log(r'Splice refused: the channel is closing'
+                                         r'|peer_out WIRE_SPLICE_ACK', start=start)
+             or l2.daemon.is_in_log(r'Splice cancelled: the channel is closing'))
+    assert not l1.daemon.is_in_log(r'peer_out WIRE_SPLICE_ACK', start=start)
+    for n in (l1, l2):
+        n.daemon.wait_for_log(r'to CLOSINGD_COMPLETE')
+    # l1 signed no new splice ...
+    assert not l1.daemon.is_in_log(r'Watching splice inflight', start=start)
+    # ... and the close spent the funding that locked.
+    bitcoind.generate_block(1, wait_for_mempool=1)
+    l1.daemon.wait_for_log(r'to ONCHAIN')
+    assert closed_on(bitcoind) == splice_txid
+    assert not l1.daemon.is_in_log('closing it unilaterally')

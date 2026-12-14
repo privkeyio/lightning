@@ -172,6 +172,21 @@ struct channel {
 	bool their_secrets_in_db;
 	u64 their_secrets_received;
 	struct secret their_last_secret;
+	/* What we have done about max_independent_secrets (not saved). */
+	bool independent_secrets_warned, independent_secrets_lease_logged;
+	bool independent_secrets_splice_logged;
+	bool independent_secrets_close_tried;
+	/* How many we stored when we started a mutual close at the cap (0
+	 * if we haven't): the backstop counts from there.  Saved in the db,
+	 * so a restart doesn't reset it. */
+	u64 independent_secrets_close_at;
+	/* When we started that mutual close, in seconds since the epoch (0 if
+	 * we haven't).  Saved in the db, so a restart re-arms its timeout, and
+	 * no other close's. */
+	u64 independent_secrets_close_started;
+	/* Fails the channel if the mutual close we started at the cap
+	 * doesn't finish in time. */
+	struct oneshot *independent_secrets_close_timer;
 
  	/* What's happening. */
  	enum channel_state state;

@@ -70,6 +70,55 @@ independent-secrets
 Without it, new channels keep requiring shachain secrets. A channel opened with
 the add-on keeps it for its whole life, even if the option is later removed.
 
+## How many secrets a channel may store
+
+```
+max-independent-secrets=1000000
+```
+
+Each update of such a channel adds a secret, and nothing else bounds them while
+the channel is open. So once a channel stores this many of the peer's secrets
+one by one (at the default, about 60 MB in sqlite3 or 116 MB in PostgreSQL,
+and with the margins below up to about 1.2 times that, 70 MB or 140 MB),
+lightningd starts a mutual close of it, as `close` would, after logging a
+warning at 90%. After `shutdown` the peer only needs as many more as it takes
+to settle the HTLCs in flight. A peer can still keep a closing channel updating
+while HTLCs remain (with `update_fee`), so once it has made us store 10% more
+than the limit (at least one more), lightningd closes the channel
+unilaterally. If the limit is lowered below what a channel already stores, the
+10% counts from where the channel is at its next update, and the close starts
+then if it can. If the mutual close hasn't finished within 48 hours,
+lightningd closes the channel unilaterally, as `close` does by default. A
+restart resets neither the 10% nor the 48 hours, but after one the peer gets
+at least 10 minutes to finish the close, however long lightningd was down, and
+a clock that has gone back counts as no time having passed. So a close already
+started keeps its timeout even if the limit is then set to 0 (which takes a
+restart), unlike `close`'s own timeout, which a restart forgets. A channel the
+peer
+leased from us is closed at its first update after the lease expires, or
+unilaterally before then once the peer has made us store 10% more than the
+limit: our funds stay locked until the lease expires either way. A channel
+with a pending splice is closed once the splice locks, since BOLT 2 doesn't
+allow `shutdown` before then, or straight away if the splice is aborted. An
+aborted RBF attempt only drops that attempt, so the close then waits for the
+splice it would have replaced. The 10% applies meanwhile, and is all that
+bounds a splice which never confirms. Once the close has started, neither side
+can start a splice: one the peer proposes is refused, and the connection
+closed, before it can delay the `shutdown`. (BOLT 2 asks for `tx_abort` there
+if the peer hasn't sent `shutdown`, but after one the subdaemon restarts
+without knowing whether ours went out, while reconnecting resends it.) That
+holds from the moment the
+close starts, including at the lock of a splice it waited for, since the
+subdaemon waits for lightningd before it reads anything else from the peer.
+So the 10% can close a channel unilaterally without a mutual close having been
+tried: during a lease, while a splice is pending, or after the 48 hours. 0
+means no limit.
+
+The peer can't learn the limit, so BOLT 3 recommends one of at least 1,000,000,
+which an ordinary channel never reaches. Below that lightningd logs a warning
+at startup: with a small limit the 10% comes down to a single secret, and an
+honest peer could have its channel closed unilaterally.
+
 ## Limits
 
 - **Static channel backups** carry the peer's shachain, and not the secrets in

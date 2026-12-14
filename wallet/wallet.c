@@ -1290,6 +1290,58 @@ static bool wallet_shachain_load(struct wallet *wallet, u64 id,
 	return true;
 }
 
+void wallet_independent_secrets_close_at_set(struct wallet *w,
+					     u64 channel_dbid,
+					     u64 close_at)
+{
+	struct db_stmt *stmt;
+
+	stmt = db_prepare_v2(w->db,
+			     SQL("UPDATE channels"
+				 " SET independent_secrets_close_at = ?"
+				 " WHERE id = ?;"));
+	db_bind_u64(stmt, close_at);
+	db_bind_u64(stmt, channel_dbid);
+	db_exec_prepared_v2(take(stmt));
+}
+
+void wallet_independent_secrets_close_started_set(struct wallet *w,
+						  u64 channel_dbid,
+						  u64 started)
+{
+	struct db_stmt *stmt;
+
+	stmt = db_prepare_v2(w->db,
+			     SQL("UPDATE channels"
+				 " SET independent_secrets_close_started = ?"
+				 " WHERE id = ?;"));
+	db_bind_u64(stmt, started);
+	db_bind_u64(stmt, channel_dbid);
+	db_exec_prepared_v2(take(stmt));
+}
+
+static void wallet_independent_secrets_close_load(struct wallet *w,
+						  struct channel *chan)
+{
+	struct db_stmt *stmt;
+
+	chan->independent_secrets_close_at = 0;
+	chan->independent_secrets_close_started = 0;
+	stmt = db_prepare_v2(w->db,
+			     SQL("SELECT independent_secrets_close_at"
+				 ", independent_secrets_close_started"
+				 " FROM channels WHERE id = ?;"));
+	db_bind_u64(stmt, chan->dbid);
+	db_query_prepared(stmt);
+	if (db_step(stmt)) {
+		chan->independent_secrets_close_at
+			= db_col_u64(stmt, "independent_secrets_close_at");
+		chan->independent_secrets_close_started
+			= db_col_u64(stmt, "independent_secrets_close_started");
+	}
+	tal_free(stmt);
+}
+
 void wallet_revocation_secret_add(struct wallet *w,
 				  u64 channel_dbid,
 				  u64 commitnum,
@@ -2364,6 +2416,7 @@ static struct channel *wallet_stmt2channel(struct wallet *w, struct db_stmt *stm
 			= wallet_revocation_secrets_latest(w, chan->dbid,
 							   &chan->their_secrets_received,
 							   &chan->their_last_secret);
+		wallet_independent_secrets_close_load(w, chan);
 	}
 
 	return chan;

@@ -166,6 +166,11 @@ static struct lightningd *new_lightningd(const tal_t *ctx)
 	ld->dev_hsmd_warn_on_overgrind = false;
 	ld->dev_hsmd_independent_secrets_sender = false;
 	ld->dev_independent_secrets_any_channel = false;
+	/* About 60MB of the db in sqlite3, or 116MB in PostgreSQL: with the
+	 * margins past it, up to about 70MB or 140MB a channel. */
+	ld->max_independent_secrets = 1000000;
+	/* As long as `close` waits by default. */
+	ld->dev_independent_secrets_close_timeout = 48 * 60 * 60;
 	ld->dev_handshake_no_reply = false;
 	ld->dev_strict_forwarding = false;
 	ld->dev_limit_connections_inflight = false;
@@ -1279,6 +1284,21 @@ static void pipe_recover_secret(const char *secret)
  * itself, against a shachain, so we refuse to offer it with one. */
 static void check_independent_secrets(struct lightningd *ld)
 {
+	/* A limit SHOULD NOT be below 1,000,000 (BOLT 3): the peer can't
+	 * learn it, so an honest one could meet a smaller one, and with it a
+	 * backstop of a few secrets. */
+	if (ld->max_independent_secrets != 0
+	    && ld->max_independent_secrets < 1000000)
+		log_unusual(ld->log,
+			    "max-independent-secrets=%"PRIu64" is below"
+			    " 1,000,000, the lowest limit BOLT 3 recommends: an"
+			    " honest peer may reach it, and have its channel"
+			    " closed unilaterally once it has us store another"
+			    " %"PRIu64,
+			    ld->max_independent_secrets,
+			    ld->max_independent_secrets / 10
+			    ? ld->max_independent_secrets / 10 : 1);
+
 	if (!feature_offered(ld->our_features->bits[INIT_FEATURE],
 			     OPT_INDEPENDENT_SECRETS)) {
 		/* Only such a peer accepts the secrets it makes. */
@@ -1532,6 +1552,7 @@ int main(int argc, char *argv[])
 								 &num_channels));
 	check_dev_independent_secrets_sender(ld, num_channels);
 	check_independent_secrets_channels(ld);
+	independent_secrets_arm_close_timers(ld);
 	db_commit_transaction(ld->wallet->db);
 
 	/*~ Now we have channels, try to ensure we have enough file descriptors
