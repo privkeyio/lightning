@@ -11,6 +11,7 @@ from fixtures import *  # noqa: F401,F403
 from pyln.client import RpcError
 from utils import wait_for, only_one, first_scid, TEST_NETWORK, TIMEOUT
 import pytest
+import re
 
 
 pytestmark = [
@@ -27,12 +28,12 @@ REQUIRES_CAP = {'dev-max-htlc-value-in-flight': OPENING,
 CAP_ERRORS = ['Bad peer_add_htlc', 'Peer permanent failure']
 
 
-def _nodes(node_factory, l2_opts={}):
+def _nodes(node_factory, l2_opts={}, l1_opts={}):
     opts = {'may_reconnect': True, 'dev-no-reconnect': None}
     l2o = dict(opts, **REQUIRES_CAP)
     l2o.update(l2_opts)
     l1, l2 = node_factory.line_graph(2, fundamount=1000000, wait_for_announce=True,
-                                     opts=[dict(opts), l2o])
+                                     opts=[dict(opts, **l1_opts), l2o])
     # For the splices in
     l1.fundwallet(5000000)
     return l1, l2
@@ -120,6 +121,32 @@ def _restart(node, l1, l2, opts_change=None):
     node.start()
     l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
     _connected(l1, l2)
+
+
+def _scid_int(scid):
+    block, tx, out = (int(x) for x in scid.split('x'))
+    return block << 40 | tx << 16 | out
+
+
+def _updates_received(node, scid):
+    """htlc_maximum_msat of every channel_update for scid that node received
+    from its peer, read from its io log (needs log-level=io)."""
+    want = _scid_int(scid)
+    maxes = []
+    node.daemon.logs_catchup()
+    for ln in node.daemon.logs:
+        m = re.search(r'\[IN\] 0102([0-9a-f]+)', ln)
+        if not m:
+            continue
+        msg = bytes.fromhex(m.group(1))
+        # signature, chain_hash, then short_channel_id
+        if int.from_bytes(msg[96:104], 'big') != want:
+            continue
+        # timestamp, message_flags, channel_flags, cltv_expiry_delta,
+        # htlc_minimum_msat, fee_base_msat, fee_proportional_millionths,
+        # then htlc_maximum_msat
+        maxes.append(int.from_bytes(msg[128:136], 'big'))
+    return maxes
 
 
 def _check_clean(*nodes):
@@ -380,7 +407,8 @@ def test_splice_inflight_cap_setchannel(node_factory, bitcoind):
 
 def test_splice_inflight_cap_setchannel_before_upgrade(node_factory, bitcoind):
     """An htlcmax setchannel set before we stored it is lowered when the
-    channel can't send it, but doesn't then follow the cap back up past it."""
+    channel can't send it, then taken as the operator's: a splice-in brings
+    it back to that value, but not past it."""
     l1, l2 = _nodes(node_factory)
     _splice_in(l1, l2, bitcoind, 1000000)
     _reconnect(l1, l2)
@@ -401,9 +429,10 @@ def test_splice_inflight_cap_setchannel_before_upgrade(node_factory, bitcoind):
     lowered = _caps(l1)[2]
     assert lowered < 1500000000
     _splice_in(l1, l2, bitcoind, 1700000)
+    assert _caps(l1)[2] == 1500000000
     _reconnect(l1, l2)
     _reconnect(l1, l2)
-    assert _caps(l1)[2] == lowered
+    assert _caps(l1)[2] == 1500000000
     _check_clean(l1, l2)
 
 
@@ -533,3 +562,145 @@ def test_splice_inflight_cap_substitution(node_factory, bitcoind):
     wait_for(lambda: _caps(l1) == (RAISED, RAISED, RAISED))
     _pay(l1, l2, 1200000000)
     _check_clean(l1, l2)
+
+
+@pytest.mark.parametrize('setchannel', [False, True])
+def test_splice_in_raises_htlcmax_held_by_capacity(node_factory, bitcoind, setchannel):
+    """A peer that sets no in-flight cap (l2 here is a plain node): nothing
+    raises the cap in a splice, but a splice-in still raises
+    htlc_maximum_msat that the old capacity held, as the splice locks, to
+    what the channel can now send.  An operator's setchannel value is kept."""
+    opts = {'may_reconnect': True, 'dev-no-reconnect': None}
+    l1, l2 = node_factory.line_graph(2, fundamount=1000000, wait_for_announce=True,
+                                     opts=[dict(opts), dict(opts)])
+    l1.fundwallet(5000000)
+    before = _caps(l1)[2]
+    assert before == _possible(l1)
+    if setchannel:
+        l1.rpc.setchannel(l2.info['id'], htlcmax=500000000)
+        before = 500000000
+    assert _caps(l1)[2] == before
+
+    _splice_in(l1, l2, bitcoind, 1000000)
+    c = _chan(l1)
+    assert int(c['total_msat']) > 1500000000
+    htlcmax = _caps(l1)[2]
+    if setchannel:
+        assert htlcmax == 500000000
+    else:
+        assert htlcmax == _possible(l1)
+        assert htlcmax > before
+        assert l1.daemon.is_in_log(r'splice: htlc_maximum_msat {}msat -> {}msat'.format(before, htlcmax))
+    wait_for(lambda: _graph_htlcmax(l1, l2) == [htlcmax])
+    if not setchannel:
+        _pay(l1, l2, before + 100000000)
+
+    # A reconnection and a restart keep it.
+    _reconnect(l1, l2)
+    assert _caps(l1)[2] == htlcmax
+    _restart(l1, l1, l2)
+    assert _caps(l1)[2] == htlcmax
+    _check_clean(l1, l2)
+
+
+def test_splice_in_keeps_setchannel_above_capacity(node_factory, bitcoind):
+    """setchannel with an htlcmax above what the channel can send gives
+    capacity minus reserve; a splice-in raises it only up to the value asked
+    for, never to the config's htlc-maximum-msat."""
+    opts = {'may_reconnect': True, 'dev-no-reconnect': None}
+    l1, l2 = node_factory.line_graph(2, fundamount=1000000, wait_for_announce=True,
+                                     opts=[dict(opts), dict(opts)])
+    l1.fundwallet(5000000)
+    l1.rpc.setchannel(l2.info['id'], htlcmax=1500000000)
+    assert _caps(l1)[2] == _possible(l1) == OPENING
+
+    _splice_in(l1, l2, bitcoind, 2000000)
+    assert _possible(l1) > 1500000000
+    assert _caps(l1)[2] == 1500000000
+    wait_for(lambda: _graph_htlcmax(l1, l2) == [1500000000])
+
+    # A reconnection and a restart keep it.
+    _reconnect(l1, l2)
+    assert _caps(l1)[2] == 1500000000
+    _restart(l1, l1, l2)
+    assert _caps(l1)[2] == 1500000000
+    _check_clean(l1, l2)
+
+
+def test_splice_out_config_htlcmax_not_a_setchannel(node_factory, bitcoind):
+    """A channel held at the config's htlc-maximum-msat, with no
+    setchannel, is lowered by a splice-out without being taken for a
+    setchannel value (no unusual log), and a splice-in brings it back."""
+    l1, l2 = _nodes(node_factory, l1_opts={'htlc-maximum-msat': 500000000})
+    assert _caps(l1)[2] == 500000000
+    _splice_out(l1, l2, bitcoind, 700000)
+    wait_for(lambda: _caps(l1)[2] == _possible(l1))
+    assert _caps(l1)[2] < 500000000
+    assert not l1.daemon.is_in_log('keeping htlc_maximum_msat')
+    _splice_in(l1, l2, bitcoind, 1000000)
+    wait_for(lambda: _caps(l1)[2] == 500000000)
+    _check_clean(l1, l2)
+
+
+def test_splice_in_raise_waits_for_new_scid(node_factory, bitcoind):
+    """After a splice-out, a splice-in raises htlc_maximum_msat only once the
+    new scid is in place: a channel_update for the old scid above its
+    capacity is refused by peers (Lightning Fork does)."""
+    l1, l2 = _nodes(node_factory, l2_opts={'log-level': 'io'})
+    _splice_out(l1, l2, bitcoind, 300000)
+    wait_for(lambda: _caps(l1)[2] == _possible(l1))
+    old_scid = _chan(l1)['short_channel_id']
+    old_cap = int(_chan(l1)['total_msat'])
+    before = _caps(l1)[2]
+    wait_for(lambda: before in _updates_received(l2, old_scid))
+    _splice_in(l1, l2, bitcoind, 500000)
+    wait_for(lambda: _chan(l1)['short_channel_id'] != old_scid)
+    wait_for(lambda: _caps(l1)[2] > before)
+    raised = _caps(l1)[2]
+    new_scid = _chan(l1)['short_channel_id']
+    # What l1 sent: the raised value only for the new scid, never for the
+    # old one above that channel's capacity.
+    wait_for(lambda: raised in _updates_received(l2, new_scid))
+    assert all(m <= old_cap for m in _updates_received(l2, old_scid))
+    for c in l2.rpc.listchannels(old_scid)['channels']:
+        assert int(c['htlc_maximum_msat']) <= old_cap
+    _check_clean(l1, l2)
+
+
+def test_splice_in_locked_while_shutting_down(node_factory, bitcoind, executor):
+    """A splice-in that locks while the channel is shutting down doesn't
+    change the scid (change_scid() doesn't run), so htlc_maximum_msat isn't
+    raised: no channel_update goes out above the old capacity, and the close
+    spends the splice."""
+    l1, l2 = _nodes(node_factory, l2_opts={'log-level': 'io'})
+    _splice_out(l1, l2, bitcoind, 300000)
+    wait_for(lambda: _caps(l1)[2] == _possible(l1))
+    old_scid = _chan(l1)['short_channel_id']
+    old_cap = int(_chan(l1)['total_msat'])
+    before = _caps(l1)[2]
+    wait_for(lambda: before in _updates_received(l2, old_scid))
+    start = len(l1.daemon.logs)
+
+    splice_txid = l1.rpc.splicein(l1.get_channel_id(l2), "500000")['txid']
+    for n in (l1, l2):
+        n.daemon.wait_for_log(r'CHANNELD_NORMAL to CHANNELD_AWAITING_SPLICE')
+    fut = executor.submit(l1.rpc.close, l2.info['id'])
+    l1.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_SHUTTING_DOWN')
+
+    bitcoind.generate_block(6, wait_for_mempool=splice_txid)
+    fut.result(TIMEOUT)
+    for n in (l1, l2):
+        wait_for(lambda: _chan(n)['state'] == 'CLOSINGD_COMPLETE')
+    c = _chan(l1)
+    assert c['funding_txid'] == splice_txid
+    assert c['short_channel_id'] == old_scid
+    assert int(c['updates']['local']['htlc_maximum_msat']) == before
+    assert not l1.daemon.is_in_log(r'splice: htlc_maximum_msat', start=start)
+    assert not l1.daemon.is_in_log(r'Short channel id changed', start=start)
+    assert all(m <= old_cap for m in _updates_received(l2, old_scid))
+    close_txid = only_one(bitcoind.rpc.getrawmempool())
+    close_tx = bitcoind.rpc.getrawtransaction(close_txid, True)
+    assert only_one(close_tx['vin'])['txid'] == splice_txid
+    for n in (l1, l2):
+        for err in CAP_ERRORS:
+            assert not n.daemon.is_in_log(err), err

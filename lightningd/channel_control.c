@@ -890,6 +890,13 @@ static void change_scid(struct channel *channel,
 		 fmt_short_channel_id(tmpctx, *channel->scid),
 		 fmt_short_channel_id(tmpctx, scid));
 	channel_set_scid(channel, &scid);
+	/* A splice-in raises htlc_maximum_msat only now, under the new scid
+	 * (see update_channel_from_inflight()). */
+	if (channel->htlcmax_raise_from) {
+		channel_htlcmax_raise(channel, *channel->htlcmax_raise_from);
+		channel->htlcmax_raise_from = tal_free(channel->htlcmax_raise_from);
+		wallet_channel_save(channel->peer->ld->wallet, channel);
+	}
 	/* In case we broadcast it before (e.g. splice!) */
 	channel_add_old_scid(channel, old_scid);
 	channel_gossip_scid_changed(channel);
