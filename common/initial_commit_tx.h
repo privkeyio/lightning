@@ -21,6 +21,14 @@ struct wally_tx_output;
 u64 commit_number_obscurer(const struct pubkey *opener_payment_basepoint,
 			   const struct pubkey *accepter_payment_basepoint);
 
+/* The commitment number which a commitment transaction with this locktime
+ * and first input's sequence carries, unobscured.  onchaind and lightningd
+ * both read it, so a breach finds the same secret either way. */
+u64 unmask_commit_number(u32 locktime, u32 sequence,
+			 enum side opener,
+			 const struct pubkey *local_payment_basepoint,
+			 const struct pubkey *remote_payment_basepoint);
+
 
 /* The base weight of a commitment tx */
 static inline size_t commit_tx_base_weight(size_t num_untrimmed_htlcs,

@@ -860,34 +860,6 @@ static void unknown_spend(struct tracked_output *out,
 		     fmt_bitcoin_txid(tmpctx, &tx_parts->txid));
 }
 
-static u64 unmask_commit_number(const struct tx_parts *tx,
-				uint32_t locktime,
-				enum side opener,
-				const struct pubkey *local_payment_basepoint,
-				const struct pubkey *remote_payment_basepoint)
-{
-	u64 obscurer;
-	const struct pubkey *keys[NUM_SIDES];
-	keys[LOCAL] = local_payment_basepoint;
-	keys[REMOTE] = remote_payment_basepoint;
-
-	/* BOLT #3:
-	 *
-	 * The 48-bit commitment number is obscured by `XOR` with the lower 48 bits of...
-	 */
-	obscurer = commit_number_obscurer(keys[opener], keys[!opener]);
-
-	/* BOLT #3:
-	 *
-	 * * locktime: upper 8 bits are 0x20, lower 24 bits are the lower 24 bits of the obscured commitment number
-	 *...
-	 * * `txin[0]` sequence: upper 8 bits are 0x80, lower 24 bits are upper 24 bits of the obscured commitment number
-	 */
-	return ((locktime & 0x00FFFFFF)
-		| (tx->inputs[0]->sequence & (u64)0x00FFFFFF) << 24)
-		^ obscurer;
-}
-
 static bool is_mutual_close(const struct tx_parts *tx,
 			    uint32_t locktime,
 			    const u8 *local_scriptpubkey,
@@ -3679,7 +3651,9 @@ int main(int argc, char *argv[])
 		 *    *latest commitment transaction*.
 		 */
 		struct secret revocation_preimage;
-		commit_num = unmask_commit_number(tx, locktime, opener,
+		commit_num = unmask_commit_number(locktime,
+						  tx->inputs[0]->sequence,
+						  opener,
 						  &basepoints[LOCAL].payment,
 						  &basepoints[REMOTE].payment);
 
