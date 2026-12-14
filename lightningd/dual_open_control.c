@@ -719,6 +719,7 @@ openchannel2_hook_cb(struct openchannel2_payload *payload STEALS)
 
 	/* Channel open is currently in progress elsewhere! */
 	if (channel->open_attempt) {
+		channel->independent_secrets_offer = false;
 		msg = towire_dualopend_fail(NULL, "Already initiated channel"
 					    " open");
 		log_debug(dualopend->ld->log,
@@ -729,6 +730,7 @@ openchannel2_hook_cb(struct openchannel2_payload *payload STEALS)
 	tal_del_destructor2(dualopend, openchannel2_remove_dualopend, payload);
 
 	if (payload->err_msg) {
+		channel->independent_secrets_offer = false;
 		log_debug(dualopend->ld->log,
 			  "openchannel2 hook rejects and says '%s'",
 			  payload->err_msg);
@@ -2339,6 +2341,10 @@ static void accepter_got_offer(struct subd *dualopend,
 
 	err = dev_independent_secrets_refused(dualopend->ld,
 					      payload->channel_type);
+	if (!err)
+		err = independent_secrets_peer_refused(dualopend->ld,
+						       channel->peer, channel,
+						       payload->channel_type);
 	if (err) {
 		subd_send_msg(dualopend, take(towire_dualopend_fail(NULL, err)));
 		tal_free(payload);
@@ -2370,6 +2376,11 @@ static void accepter_got_offer(struct subd *dualopend,
 	else
 		payload->channel_max = chainparams->max_funding;
 
+	/* Count it from now, so another open from the peer meanwhile sees
+	 * it. */
+	channel->independent_secrets_offer
+		= channel_type_has(payload->channel_type,
+				   OPT_INDEPENDENT_SECRETS);
 	tal_add_destructor2(dualopend, openchannel2_remove_dualopend, payload);
 	plugin_hook_call_openchannel2(dualopend->ld, NULL, payload);
 }

@@ -2561,6 +2561,7 @@
             "ListConfigs.configs.max-concurrent-htlcs": 42,
             "ListConfigs.configs.max-dust-htlc-exposure-msat": 45,
             "ListConfigs.configs.max-independent-secrets": 78,
+            "ListConfigs.configs.max-independent-secrets-channels": 79,
             "ListConfigs.configs.max-locktime-blocks": 34,
             "ListConfigs.configs.min-capacity-sat": 46,
             "ListConfigs.configs.network": 13,
@@ -2816,6 +2817,10 @@
         "ListconfigsConfigsMax-independent-secrets": {
             "ListConfigs.configs.max-independent-secrets.source": 1,
             "ListConfigs.configs.max-independent-secrets.value_int": 2
+        },
+        "ListconfigsConfigsMax-independent-secrets-channels": {
+            "ListConfigs.configs.max-independent-secrets-channels.source": 1,
+            "ListConfigs.configs.max-independent-secrets-channels.value_int": 2
         },
         "ListconfigsConfigsMax-locktime-blocks": {
             "ListConfigs.configs.max-locktime-blocks.source": 2,
@@ -10424,6 +10429,18 @@
             "deprecated": null
         },
         "ListConfigs.configs.max-independent-secrets": {
+            "added": "v26.06.10-blake2b.5",
+            "deprecated": null
+        },
+        "ListConfigs.configs.max-independent-secrets-channels": {
+            "added": "v26.06.10-blake2b.5",
+            "deprecated": null
+        },
+        "ListConfigs.configs.max-independent-secrets-channels.source": {
+            "added": "v26.06.10-blake2b.5",
+            "deprecated": null
+        },
+        "ListConfigs.configs.max-independent-secrets-channels.value_int": {
             "added": "v26.06.10-blake2b.5",
             "deprecated": null
         },

@@ -518,6 +518,17 @@ a limit of at least 1,000,000, since the peer can't learn it: below that we log
 a warning at startup.  0 means no limit (default 1000000).  (Added in
 v26.06.10-blake2b.5).
 
+* **max-independent-secrets-channels**=*INTEGER*
+
+  Refuse a channel with `option_independent_secrets` (see
+**independent-secrets**) from a peer which has opened this many to us, since
+each can make us store up to about 1.2 times **max-independent-secrets** of its
+secrets.  An open counts from when we accept its offer, and a closed channel
+counts until its outputs are resolved and its secrets are gone, unless it
+stored none.  The peer can still open channels without the add-on.  Channels we
+open aren't counted.  0 means no limit (default 1).  (Added in
+v26.06.10-blake2b.5).
+
 * **max-dust-htlc-exposure-msat**=*MILLISATOSHI*
 
   Option which limits the total amount of sats to be allowed as dust on a channel.

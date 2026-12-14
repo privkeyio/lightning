@@ -119,6 +119,22 @@ which an ordinary channel never reaches. Below that lightningd logs a warning
 at startup: with a small limit the 10% comes down to a single secret, and an
 honest peer could have its channel closed unilaterally.
 
+## How many such channels a peer may open
+
+```
+max-independent-secrets-channels=1
+```
+
+Each channel with the add-on can make us store up to about 1.2 times
+`max-independent-secrets` of the peer's secrets: at the default, about 70 MB
+in sqlite3 or 140 MB in PostgreSQL (measured with the table's own schema, at
+about 60 and 116 bytes a secret). So lightningd refuses one from a peer which
+has already opened this many to it, as BOLT 3 allows. An open counts from
+when lightningd accepts its offer, so opens in flight at the same time count
+too, and a channel counts until its outputs are resolved and its secrets are
+gone, unless it stored none. Channels without the add-on, and channels we
+open, aren't counted. 0 means no limit.
+
 ## Limits
 
 - **Static channel backups** carry the peer's shachain, and not the secrets in
