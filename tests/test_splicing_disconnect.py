@@ -568,3 +568,13 @@ def test_splice_peer_aborts_instead_of_signing_first(node_factory, bitcoind, exe
     tx_signatures, within the negotiation."""
     splice_peer_aborts_before_signing_first(node_factory, bitcoind, executor,
                                             warn=False)
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+def test_splice_peer_aborts_before_signing_first(node_factory, bitcoind, executor):
+    """The peer should sign first, and answers with a warning and then
+    tx_abort, which reaches us outside the negotiation."""
+    splice_peer_aborts_before_signing_first(node_factory, bitcoind, executor,
+                                            warn=True)

@@ -2094,8 +2094,37 @@ static bool missing_user_signatures(const struct peer *peer,
 	return false;
 }
 
+/* BOLT #2:
+ * A sending node:
+ *   - MUST NOT have already transmitted `tx_signatures`
+ */
+/* As initiator we sign the shared input when the inflight is created, before
+ * sending anything, so our signature alone does not mean we sent it. An
+ * accepter only signs as it sends tx_signatures. Once they have signed, the
+ * tx may be complete elsewhere (older builds could clear i_sent_sigs, and a
+ * multi-channel splice carries it to other peers), so that also counts as
+ * sent. */
+static bool may_have_sent_sigs(struct peer *peer, struct inflight *itr)
+{
+	return itr->i_sent_sigs
+		|| itr->remote_tx_sigs
+		|| have_they_signed_inflight(peer, itr)
+		|| shared_input_finalized(peer, itr)
+		|| (!itr->i_am_initiator && have_i_signed_inflight(peer, itr));
+}
+
+static NORETURN void refuse_tx_abort(struct peer *peer, const u8 *msg,
+				     const struct inflight *itr)
+{
+	peer_failed_err(peer->pps, &peer->channel_id, "tx_abort"
+			" is not allowed after I have sent my"
+			" signature. msg: %s txid: %s",
+			tal_hex(tmpctx, msg),
+			fmt_bitcoin_txid(tmpctx, &itr->outpoint.txid));
+}
+
 /* `txid` is which tx to abort (aka remove inflight). NULL means just restart
- * channeld and dont abort any specific inflight. */
+ * channeld, aborting at most an unsigned last inflight (below). */
 static void check_tx_abort(struct peer *peer, const u8 *msg, struct bitcoin_txid *txid)
 {
 	struct inflight *inflight;
@@ -2111,31 +2140,26 @@ static void check_tx_abort(struct peer *peer, const u8 *msg, struct bitcoin_txid
 		struct inflight *itr = peer->splice_state->inflights[i];
 		if (!bitcoin_txid_eq(&itr->outpoint.txid, txid))
 			continue;
-		/* BOLT #2:
-		 * A sending node:
-		 *   - MUST NOT have already transmitted `tx_signatures`
-		 */
-		/* As initiator we sign the shared input when the inflight is
-		 * created, before sending anything, so our signature alone
-		 * does not mean we sent it. An accepter only signs as it
-		 * sends tx_signatures. Once they have signed, the tx may be
-		 * complete elsewhere (older builds could clear i_sent_sigs,
-		 * and a multi-channel splice carries it to other peers), so
-		 * that also counts as sent. */
-		if (itr->i_sent_sigs
-		    || itr->remote_tx_sigs
-		    || have_they_signed_inflight(peer, itr)
-		    || shared_input_finalized(peer, itr)
-		    || (!itr->i_am_initiator
-			&& have_i_signed_inflight(peer, itr))) {
-			peer_failed_err(peer->pps, &peer->channel_id, "tx_abort"
-				        " is not allowed after I have sent my"
-				        " signature. msg: %s txid: %s",
-				        tal_hex(tmpctx, msg),
-				        fmt_bitcoin_txid(tmpctx,
-				        		 &itr->outpoint.txid));
-		}
+		if (may_have_sent_sigs(peer, itr))
+			refuse_tx_abort(peer, msg, itr);
 		inflight = itr;
+	}
+
+	/* With no txid (a tx_abort outside a negotiation, say after a warning
+	 * ended a wait for tx_signatures), look at the last inflight.  If
+	 * neither side's signatures went out, nothing can complete it, so it
+	 * goes with the abort, as it does for the peer: kept, our next
+	 * commitment_signed batch would not match theirs.
+	 *
+	 * Not while a negotiation that hasn't added its own is going, such as
+	 * an RBF attempt: the abort ends only that one, and the last is the
+	 * one it sits on, which the peer keeps. */
+	if (!txid
+	    && !(peer->splicing && peer->splicing->started
+		 && !peer->splicing->added_inflight)) {
+		struct inflight *last = last_inflight(peer);
+		if (last && !may_have_sent_sigs(peer, last))
+			inflight = last;
 	}
 
 	if (!fromwire_tx_abort(tmpctx, msg, &channel_id, &data))
@@ -4795,6 +4819,7 @@ static void splice_accepter(struct peer *peer, const u8 *inmsg)
 				 "Can't splice while shutting down");
 
 	peer->splicing = splicing_new(peer);
+	peer->splicing->started = true;
 
 	ictx = new_interactivetx_context(tmpctx, our_role,
 					 peer->pps, peer->channel_id);
@@ -5615,6 +5640,7 @@ static void handle_splice_stfu_success(struct peer *peer)
 					 init_rbf_tlvs);
 	}
 
+	peer->splicing->started = true;
 	peer_write(peer->pps, take(msg));
 }
 
