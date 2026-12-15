@@ -194,6 +194,9 @@ struct peer {
 
 	/* Signing second, send a warning instead of tx_signatures */
 	bool dev_splice_warn_instead_of_sigs;
+	/* Send tx_abort instead of tx_signatures, after a warning with
+	 * dev_splice_warn_instead_of_sigs */
+	bool dev_splice_abort_instead_of_sigs;
 
 	/* Seconds to wait before reporting a requested STFU */
 	u32 dev_delay_confirmed_stfu;
@@ -4220,6 +4223,7 @@ static void resume_splice_negotiation(struct peer *peer,
 	struct witness **inws;
 	struct bitcoin_signature *their_sig;
 	const char *err;
+	bool sign_first;
 
 	if (peer->splicing) {
 		inws = peer->splicing->inws;
@@ -4303,8 +4307,13 @@ static void resume_splice_negotiation(struct peer *peer,
 			      "Reading sign_splice_tx reply: %s",
 			      tal_hex(tmpctx, msg));
 
-	/* Set the splice_sig on the splice funding tx psbt */
-	if (send_signature
+	sign_first = do_i_send_tx_sigs_first(peer, current_psbt, our_role,
+					     inflight->force_sign_first);
+
+	/* Set the splice_sig on the splice funding tx psbt.  Signing second,
+	 * that waits for their tx_signatures, when ours go out: until then,
+	 * nothing should take ours as sent (check_tx_abort()). */
+	if (send_signature && sign_first
 		&& !psbt_input_set_signature(current_psbt, splice_funding_index,
 					     &peer->channel->funding_pubkey[LOCAL],
 					     &splice_sig))
@@ -4352,25 +4361,37 @@ static void resume_splice_negotiation(struct peer *peer,
 
 	psbt_txid(tmpctx, current_psbt, &final_txid, NULL);
 
-	/* Never clear it: send_signature is false when we only receive theirs */
-	if (send_signature)
-		inflight->i_sent_sigs = true;
-	if (do_i_send_tx_sigs_first(peer, current_psbt, our_role,
-				    inflight->force_sign_first)
-		&& send_signature) {
-		msg = towire_channeld_update_inflight(NULL, current_psbt,
-						      NULL, NULL, NULL,
-						      inflight->locked_scid,
-						      inflight->i_sent_sigs,
-						      false);
-		wire_sync_write(MASTER_FD, take(msg));
+	/* Set only as ours go out, and never cleared: send_signature is false
+	 * when we only receive theirs */
+	if (sign_first && send_signature) {
+		if (peer->dev_splice_abort_instead_of_sigs && peer->splicing) {
+			/* None of ours go out.  A warning first ends their
+			 * wait for them, so the tx_abort reaches them outside
+			 * the negotiation.  Wait for their ack like any abort,
+			 * so we don't take it for a new tx_abort and ack it. */
+			if (peer->dev_splice_warn_instead_of_sigs)
+				peer_write(peer->pps,
+					   take(towire_warningfmt(NULL,
+								  &peer->channel_id,
+								  "dev-splice-abort-instead-of-sigs")));
+			splice_abort(peer, inflight,
+				     "dev-splice-abort-instead-of-sigs");
+		} else {
+			inflight->i_sent_sigs = true;
+			msg = towire_channeld_update_inflight(NULL, current_psbt,
+							      NULL, NULL, NULL,
+							      inflight->locked_scid,
+							      inflight->i_sent_sigs,
+							      false);
+			wire_sync_write(MASTER_FD, take(msg));
 
-		/* Only send once lightningd has stored i_sent_sigs */
-		msg = towire_channeld_splice_sending_sigs(NULL, &final_txid);
-		master_wait_sync_reply(tmpctx, peer, take(msg),
-				       WIRE_CHANNELD_SPLICE_SENDING_SIGS_REPLY);
+			/* Only send once lightningd has stored i_sent_sigs */
+			msg = towire_channeld_splice_sending_sigs(NULL, &final_txid);
+			master_wait_sync_reply(tmpctx, peer, take(msg),
+					       WIRE_CHANNELD_SPLICE_SENDING_SIGS_REPLY);
 
-		peer_write(peer->pps, sigmsg);
+			peer_write(peer->pps, sigmsg);
+		}
 	}
 
 	their_pubkey = &peer->channel->funding_pubkey[REMOTE];
@@ -4478,6 +4499,19 @@ static void resume_splice_negotiation(struct peer *peer,
 		}
 	}
 
+	/* Signing second, ours go out now that we have theirs */
+	if (send_signature && !sign_first) {
+		if (!psbt_input_set_signature(current_psbt, splice_funding_index,
+					      &peer->channel->funding_pubkey[LOCAL],
+					      &splice_sig))
+			status_failed(STATUS_FAIL_INTERNAL_ERROR,
+				      "Unable to set signature internally "
+				      "funding_index: %d psbt: %s",
+				      splice_funding_index,
+				      fmt_wally_psbt(tmpctx, current_psbt));
+		inflight->i_sent_sigs = true;
+	}
+
 	if (have_i_signed_inflight(peer, inflight)
 		&& have_they_signed_inflight(peer, inflight)) {
 
@@ -4574,21 +4608,32 @@ static void resume_splice_negotiation(struct peer *peer,
 		wire_sync_write(MASTER_FD, take(msg));
 	}
 
-	if (!do_i_send_tx_sigs_first(peer, current_psbt, our_role,
-				     inflight->force_sign_first)
-		&& send_signature) {
+	if (!sign_first && send_signature) {
 		/* Only send once lightningd has stored i_sent_sigs */
 		msg = towire_channeld_splice_sending_sigs(NULL, &final_txid);
 		master_wait_sync_reply(tmpctx, peer, take(msg),
 				       WIRE_CHANNELD_SPLICE_SENDING_SIGS_REPLY);
 
 		/* Only within a negotiation: a reestablish resends them */
-		if (peer->dev_splice_warn_instead_of_sigs && peer->splicing)
-			peer_write(peer->pps,
-				   take(towire_warningfmt(NULL,
-							  &peer->channel_id,
-							  "dev-splice-warn-instead-of-sigs")));
-		else
+		if ((peer->dev_splice_warn_instead_of_sigs
+		     || peer->dev_splice_abort_instead_of_sigs)
+		    && peer->splicing) {
+			/* A warning ends their wait for our tx_signatures, so
+			 * a tx_abort after it reaches them outside the
+			 * negotiation */
+			if (peer->dev_splice_warn_instead_of_sigs)
+				peer_write(peer->pps,
+					   take(towire_warningfmt(NULL,
+								  &peer->channel_id,
+								  peer->dev_splice_abort_instead_of_sigs
+								  ? "dev-splice-abort-instead-of-sigs"
+								  : "dev-splice-warn-instead-of-sigs")));
+			if (peer->dev_splice_abort_instead_of_sigs)
+				peer_write(peer->pps,
+					   take(towire_abortfmt(NULL,
+								&peer->channel_id,
+								"dev-splice-abort-instead-of-sigs")));
+		} else
 			peer_write(peer->pps, sigmsg);
 		status_debug("Splice: we signed second");
 	}
@@ -7665,6 +7710,7 @@ static void init_channel(struct peer *peer)
 				    &peer->local_alias,
 				    &peer->dev_splice_abort_at_tx_complete,
 				    &peer->dev_splice_warn_instead_of_sigs,
+				    &peer->dev_splice_abort_instead_of_sigs,
 				    &peer->dev_delay_confirmed_stfu,
 				    &peer->dev_shutdown_during_splice,
 				    &peer->dev_splice_ack_contribution)) {

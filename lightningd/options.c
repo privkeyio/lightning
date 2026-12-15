@@ -943,6 +943,12 @@ static void dev_register_opts(struct lightningd *ld)
 		     &ld->dev_splice_warn_instead_of_sigs,
 		     "Signing a splice second, send a warning instead of"
 		     " tx_signatures until reconnect");
+	clnopt_noarg("--dev-splice-abort-instead-of-sigs", OPT_DEV,
+		     opt_set_bool,
+		     &ld->dev_splice_abort_instead_of_sigs,
+		     "Send tx_abort instead of a splice's tx_signatures"
+		     " (after a warning, with"
+		     " --dev-splice-warn-instead-of-sigs)");
 	clnopt_noarg("--dev-splice-abort-after-sigs", OPT_DEV,
 		     opt_set_bool,
 		     &ld->dev_splice_abort_after_sigs,

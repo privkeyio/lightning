@@ -394,6 +394,10 @@ struct lightningd {
 	 * tx_signatures (a reconnect resends them), so the peer's handling
 	 * of a missing tx_signatures can be tested. */
 	bool dev_splice_warn_instead_of_sigs;
+	/* Instead of a splice's tx_signatures, signing first or second,
+	 * tx_abort.  With dev_splice_warn_instead_of_sigs, a warning first,
+	 * so the peer gets the tx_abort outside the negotiation. */
+	bool dev_splice_abort_instead_of_sigs;
 
 	/* Let abort_channels reach channeld after we sent tx_signatures, so
 	 * channeld's own refusal can be tested. */

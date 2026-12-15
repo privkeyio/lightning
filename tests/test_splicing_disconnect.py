@@ -315,6 +315,7 @@ def test_splice_signed_waits_through_disconnect(node_factory, bitcoind, executor
     l2.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
 
 
+SPLICE_ABORT = 362
 SPLICE_MAY_BE_COMMITTED = 364
 
 
@@ -501,3 +502,69 @@ def test_splice_signed_broadcast_fails(node_factory, bitcoind):
     bitcoind.generate_block(6, wait_for_mempool=data['txid'])
     l1.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
     l2.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
+
+
+def splice_peer_aborts_before_signing_first(node_factory, bitcoind, executor,
+                                            warn):
+    """l2 starts a splice and should sign first, but sends tx_abort instead
+    of its tx_signatures: within the negotiation, or after a warning (warn),
+    which ends l1's wait for them, so the tx_abort reaches l1 outside it.  l1
+    signs second, so none of its signatures went out: it takes the abort,
+    rather than failing the channel as if they had, and both drop the
+    splice."""
+    l2_opts = {'dev-splice-sign-first': None,
+               'dev-splice-abort-instead-of-sigs': None}
+    if warn:
+        l2_opts['dev-splice-warn-instead-of-sigs'] = None
+    l1 = node_factory.get_node(options={'dev-splice-sign-second': None},
+                               allow_warning=True)
+    l2 = node_factory.get_node(options=l2_opts, allow_warning=True)
+    l2.openchannel(l1, 1000000)
+
+    chan_id = l2.get_channel_id(l1)
+    funds_result = l2.rpc.fundpsbt("107527sat", 0, 0, excess_as_change=True)
+    result = l2.rpc.splice_init(chan_id, 100000, funds_result['psbt'])
+    result = l2.rpc.splice_update(chan_id, result['psbt'])
+    assert result['commitments_secured'] is False
+    result = l2.rpc.splice_update(chan_id, result['psbt'])
+    assert result['commitments_secured'] is True
+    result = l2.rpc.signpsbt(result['psbt'])
+
+    fut = executor.submit(l2.rpc.splice_signed, chan_id, result['signed_psbt'])
+    if warn:
+        l1.daemon.wait_for_log(r'Received WARNING .*dev-splice-abort-instead-of-sigs')
+    l1.daemon.wait_for_log(r'Peer initiated tx_abort for reason: .*dev-splice-abort-instead-of-sigs')
+    l1.daemon.wait_for_log(r'Restarting channeld after tx_abort')
+    assert not l1.daemon.is_in_log(r'tx_abort is not allowed')
+    # The abort deleted the splice l2 signed, and none of its signatures
+    # went out, so it can't confirm: 362, not 364.
+    with pytest.raises(RpcError) as err:
+        fut.result(TIMEOUT)
+    assert err.value.error['code'] == SPLICE_ABORT
+    assert bitcoind.rpc.getrawmempool() == []
+
+    # l2 takes l1's tx_abort as the ack of its own, not as a new one to
+    # ack: a second tx_abort would reach l1's restarted channeld, and
+    # connectd would force that one closed.
+    l2.daemon.wait_for_log(r'We got TX_ABORT ack')
+    l2.daemon.wait_for_log(r'Restarting channeld after tx_abort')
+    assert not l2.daemon.is_in_log(r'Send ack of tx_abort')
+    for n in (l1, l2):
+        wait_for(lambda: only_one(n.rpc.listpeerchannels()['channels'])['peer_connected'])
+        assert only_one(n.rpc.listpeerchannels()['channels'])['state'] == 'CHANNELD_NORMAL'
+    # Neither side's signatures went out, so both drop the splice: if l1
+    # kept it, its next commitment_signed would not match l2's.
+    for n in (l1, l2):
+        assert n.db_query("SELECT count(*) as c FROM channel_funding_inflights;")[0]['c'] == 0
+    l2.rpc.xpay(l1.rpc.invoice(10000, 'after-abort', 'after-abort')['bolt11'])
+    assert not l1.daemon.is_in_log(r'Activating for message WIRE_TX_ABORT')
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+def test_splice_peer_aborts_instead_of_signing_first(node_factory, bitcoind, executor):
+    """The peer should sign first, and sends tx_abort instead of its
+    tx_signatures, within the negotiation."""
+    splice_peer_aborts_before_signing_first(node_factory, bitcoind, executor,
+                                            warn=False)
