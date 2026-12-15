@@ -2146,20 +2146,32 @@ static void check_tx_abort(struct peer *peer, const u8 *msg, struct bitcoin_txid
 	}
 
 	/* With no txid (a tx_abort outside a negotiation, say after a warning
-	 * ended a wait for tx_signatures), look at the last inflight.  If
-	 * neither side's signatures went out, nothing can complete it, so it
-	 * goes with the abort, as it does for the peer: kept, our next
-	 * commitment_signed batch would not match theirs.
+	 * ended a wait for tx_signatures), look at the last inflight.  If we
+	 * sent our signatures and don't have theirs, refuse it as above:
+	 * lightningd would end a splice_signed waiting on it, which the peer
+	 * may still complete with ours.  Once we have both, an RBF attempt on
+	 * it may be aborted.  If neither side's went out, nothing can complete
+	 * it, so it goes with the abort, as it does for the peer: kept, our
+	 * next commitment_signed batch would not match theirs.
 	 *
-	 * Not while a negotiation that hasn't added its own is going, such as
-	 * an RBF attempt: the abort ends only that one, and the last is the
-	 * one it sits on, which the peer keeps. */
+	 * None of that while a negotiation that hasn't added its own is
+	 * going, such as an RBF attempt: the abort ends only that one, and the
+	 * last is the one it sits on, which the peer keeps, so there's nothing
+	 * to refuse or drop. */
 	if (!txid
 	    && !(peer->splicing && peer->splicing->started
 		 && !peer->splicing->added_inflight)) {
 		struct inflight *last = last_inflight(peer);
-		if (last && !may_have_sent_sigs(peer, last))
+		if (last
+		    && !last->remote_tx_sigs
+		    && !have_they_signed_inflight(peer, last)
+		    && !shared_input_finalized(peer, last)) {
+			if (last->i_sent_sigs
+			    || (!last->i_am_initiator
+				&& have_i_signed_inflight(peer, last)))
+				refuse_tx_abort(peer, msg, last);
 			inflight = last;
+		}
 	}
 
 	if (!fromwire_tx_abort(tmpctx, msg, &channel_id, &data))

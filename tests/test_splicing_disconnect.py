@@ -504,6 +504,43 @@ def test_splice_signed_broadcast_fails(node_factory, bitcoind):
     l2.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
 
 
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+def test_splice_signed_peer_aborts_after_warning(node_factory, bitcoind, executor):
+    """We sign first, and the peer answers with a warning, which ends our
+    wait for its tx_signatures, then with tx_abort, which reaches us outside
+    the negotiation.  The peer holds our signatures, so we refuse the abort
+    (failing the channel, as within a negotiation), keep the inflight, and
+    splice_signed fails with 364, not 362."""
+    l1 = node_factory.get_node(options={'dev-splice-sign-first': None},
+                               allow_warning=True)
+    l2 = node_factory.get_node(options={'dev-splice-sign-second': None,
+                                        'dev-splice-warn-instead-of-sigs': None,
+                                        'dev-splice-abort-instead-of-sigs': None},
+                               allow_warning=True)
+    l1.openchannel(l2, 1000000)
+
+    chan_id = l1.get_channel_id(l2)
+    funds_result = l1.rpc.fundpsbt("107527sat", 0, 0, excess_as_change=True)
+    result = l1.rpc.splice_init(chan_id, 100000, funds_result['psbt'])
+    result = l1.rpc.splice_update(chan_id, result['psbt'])
+    assert result['commitments_secured'] is False
+    result = l1.rpc.splice_update(chan_id, result['psbt'])
+    assert result['commitments_secured'] is True
+    result = l1.rpc.signpsbt(result['psbt'])
+
+    fut = executor.submit(l1.rpc.splice_signed, chan_id, result['signed_psbt'])
+    l1.daemon.wait_for_log(r'Received WARNING .*dev-splice-abort-instead-of-sigs')
+    splice_signed_may_be_committed(fut, r'tx_abort is not allowed after I have'
+                                   r' sent my signature')
+    assert l1.db_query("SELECT count(*) as c FROM channel_funding_inflights;")[0]['c'] == 1
+    # The channel is failed, rather than the splice dropped.
+    l1.daemon.wait_for_log(r'Peer permanent failure in CHANNELD_AWAITING_SPLICE:'
+                           r' channeld: sent tx_abort is not allowed')
+    wait_for(lambda: only_one(l1.rpc.listpeerchannels()['channels'])['state'] == 'AWAITING_UNILATERAL')
+
+
 def splice_peer_aborts_before_signing_first(node_factory, bitcoind, executor,
                                             warn):
     """l2 starts a splice and should sign first, but sends tx_abort instead
