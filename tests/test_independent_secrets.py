@@ -275,6 +275,44 @@ def test_independent_secrets_channels_closing(node_factory, bitcoind):
     l1.rpc.fundchannel(l2.info['id'], 10**6)
 
 
+TOTAL_REFUSED = (r'Too many channels with option_independent_secrets opened to us, counting those whose'
+                 r' funding is confirmed and those whose secrets we store: we accept at most ')
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+def test_independent_secrets_channels_total(node_factory, bitcoind):
+    """max-independent-secrets-channels-total, 100 by default, bounds how
+    many channels with the add-on all peers together may have opened to us:
+    node ids cost nothing.  It counts only those which have cost their opener
+    something, whose funding is confirmed or whose secrets we store, so opens
+    which are never funded can't hold its places."""
+    l1, l2, l3, l4 = node_factory.get_nodes(4, opts=[{**ON,
+                                                      'max-independent-secrets-channels-total': 1,
+                                                      'max-independent-secrets-channels': 0},
+                                                     ON, ON, {}])
+    assert l2.rpc.listconfigs('max-independent-secrets-channels-total')['configs']['max-independent-secrets-channels-total']['value_int'] == 100
+    for n in (l1, l2, l2, l3, l4):
+        n.fundwallet(2 * 10**6)
+    for n in (l2, l3, l4):
+        n.rpc.connect(l1.info['id'], 'localhost', l1.port)
+
+    # l2's funding isn't confirmed, so it holds no place yet.
+    l2.rpc.fundchannel(l1.info['id'], 10**6)
+    l3.rpc.fundchannel(l1.info['id'], 10**6)
+
+    # Once they are, both count, and the next is refused.
+    bitcoind.generate_block(6, wait_for_mempool=2)
+    wait_for(lambda: all('short_channel_id' in c for c in l1.rpc.listpeerchannels()['channels']))
+    with pytest.raises(RpcError, match=TOTAL_REFUSED + r'1'):
+        l2.rpc.fundchannel(l1.info['id'], 10**6)
+    l1.daemon.wait_for_log(r'Too many channels with option_independent_secrets opened to us')
+
+    # Channels without the add-on, and those we open, aren't counted.
+    l4.rpc.fundchannel(l1.info['id'], 10**6)
+    l1.rpc.fundchannel(l3.info['id'], 10**6)
+
+
 @pytest.mark.parametrize("bit", [OPT_INDEPENDENT_SECRETS + 1, OPT_INDEPENDENT_SECRETS])
 def test_independent_secrets_plugin_featurebits(node_factory, bit):
     """A plugin's featurebits can't turn it on behind --independent-secrets'

@@ -170,6 +170,7 @@ static struct lightningd *new_lightningd(const tal_t *ctx)
 	 * margins past it, up to about 70MB or 140MB a channel. */
 	ld->max_independent_secrets = 1000000;
 	ld->max_independent_secrets_channels = 1;
+	ld->max_independent_secrets_channels_total = 100;
 	/* As long as `close` waits by default. */
 	ld->dev_independent_secrets_close_timeout = 48 * 60 * 60;
 	ld->dev_handshake_no_reply = false;

@@ -1725,6 +1725,13 @@ static void register_opts(struct lightningd *ld)
 		       " peer which has opened this many to us, counting opens"
 		       " in flight and closed channels whose secrets we still"
 		       " store (0 for no limit)");
+	clnopt_witharg("--max-independent-secrets-channels-total", OPT_SHOWINT,
+		       opt_set_u32, opt_show_u32,
+		       &ld->max_independent_secrets_channels_total,
+		       "Refuse a channel with option_independent_secrets once"
+		       " all peers together have opened this many to us,"
+		       " counting those whose funding is confirmed and those whose"
+		       " secrets we store (0 for no limit)");
 	clnopt_witharg("--max-dust-htlc-exposure-msat", OPT_SHOWMSATS,
 		       opt_set_msat,
 		       opt_show_msat, &ld->config.max_dust_htlc_exposure_msat,

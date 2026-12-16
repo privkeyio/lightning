@@ -361,6 +361,17 @@ static u32 independent_secrets_peer_count(const struct peer *peer,
 	return num;
 }
 
+/* Does @c count against max_independent_secrets_channels_total?  Only once
+ * it has cost its opener something: its funding is confirmed (it has a
+ * short_channel_id), or it stores secrets.  Otherwise throwaway node ids
+ * could hold every place with opens they never fund. */
+static bool independent_secrets_total_counted(const struct channel *c)
+{
+	return c->dbid != 0
+		&& independent_secrets_counted(c)
+		&& (c->their_secrets_in_db || c->scid);
+}
+
 /* lightning-blake2b/bolts#17, BOLT 3:
  *  - if both peers set `option_independent_secrets`:
  *...
@@ -368,7 +379,11 @@ static u32 independent_secrets_peer_count(const struct peer *peer,
  *      that already has many such channels with it.
  *
  * Each such channel can make us store up to about 1.2 times
- * max_independent_secrets secrets, so this bounds what one peer costs. */
+ * max_independent_secrets secrets, so this bounds what one peer costs, and
+ * max_independent_secrets_channels_total what all of them do: node ids cost
+ * nothing.  The total counts only channels which have cost their opener
+ * something, so opens in flight at the same time are each accepted, and
+ * together can take it past the limit. */
 const char *independent_secrets_peer_refused(const struct lightningd *ld,
 					     const struct peer *peer,
 					     const struct channel *opening,
@@ -386,6 +401,28 @@ const char *independent_secrets_peer_refused(const struct lightningd *ld,
 			       " secrets we still store: we accept at most %u",
 			       ld->max_independent_secrets_channels);
 
+	if (ld->max_independent_secrets_channels_total != 0) {
+		const struct peer *p;
+		const struct channel *c;
+		struct peer_node_id_map_iter it;
+		u32 num = 0;
+
+		for (p = peer_node_id_map_first(ld->peers, &it);
+		     p;
+		     p = peer_node_id_map_next(ld->peers, &it)) {
+			list_for_each(&p->channels, c, list) {
+				if (independent_secrets_total_counted(c))
+					num++;
+			}
+		}
+		if (num >= ld->max_independent_secrets_channels_total)
+			return tal_fmt(tmpctx, "Too many channels with"
+				       " option_independent_secrets opened to"
+				       " us, counting those whose funding is"
+				       " confirmed and those whose secrets we"
+				       " store: we accept at most %u",
+				       ld->max_independent_secrets_channels_total);
+	}
 	return NULL;
 }
 

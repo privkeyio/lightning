@@ -1104,9 +1104,10 @@ const char *dev_independent_secrets_refused(const struct lightningd *ld,
 
 /* Why we won't accept a channel of this type which @peer opens, or NULL if we
  * will: it has option_independent_secrets, and the peer has opened
- * max_independent_secrets_channels such channels to us, counting opens in
- * flight and closed channels whose secrets we still store.  @opening is the
- * channel being opened, if it is already in peer->channels. */
+ * max_independent_secrets_channels such channels to us, or all peers together
+ * max_independent_secrets_channels_total, counting opens in flight and closed
+ * channels whose secrets we still store.  @opening is the channel being
+ * opened, if it is already in peer->channels. */
 const char *independent_secrets_peer_refused(const struct lightningd *ld,
 					     const struct peer *peer,
 					     const struct channel *opening,

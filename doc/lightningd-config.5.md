@@ -529,6 +529,19 @@ stored none.  The peer can still open channels without the add-on.  Channels we
 open aren't counted.  0 means no limit (default 1).  (Added in
 v26.06.10-blake2b.5).
 
+* **max-independent-secrets-channels-total**=*INTEGER*
+
+  Refuse a channel with `option_independent_secrets` (see
+**independent-secrets**) once all peers together have opened this many to us:
+node ids cost nothing, so **max-independent-secrets-channels** alone doesn't
+bound what many peers cost together.  This counts only channels which have
+cost their opener something: those whose funding is confirmed, and those whose
+secrets we store (until they are gone, as for
+**max-independent-secrets-channels**).  So opens that never get funded can't
+hold places, though opens in flight at the same time are each accepted, so
+together they can take it past the limit.  0 means no limit (default 100).
+(Added in v26.06.10-blake2b.5).
+
 * **max-dust-htlc-exposure-msat**=*MILLISATOSHI*
 
   Option which limits the total amount of sats to be allowed as dust on a channel.
