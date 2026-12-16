@@ -364,6 +364,37 @@ static u32 independent_secrets_peer_count(const struct peer *peer,
 	return num;
 }
 
+/* Does @c count against max_independent_secrets_channels_total?  Only once
+ * it has cost its opener something: its funding is confirmed (it has a
+ * short_channel_id), or it stores secrets.  Otherwise throwaway node ids
+ * could hold every place with opens they never fund. */
+static bool independent_secrets_total_counted(const struct channel *c)
+{
+	return c->dbid != 0
+		&& independent_secrets_counted(c)
+		&& (c->their_secrets_in_db || c->scid);
+}
+
+/* How many channels, from all peers, count against
+ * max_independent_secrets_channels_total when we're offered another. */
+static u32 independent_secrets_total_count(const struct lightningd *ld)
+{
+	const struct peer *p;
+	const struct channel *c;
+	struct peer_node_id_map_iter it;
+	u32 num = 0;
+
+	for (p = peer_node_id_map_first(ld->peers, &it);
+	     p;
+	     p = peer_node_id_map_next(ld->peers, &it)) {
+		list_for_each(&p->channels, c, list) {
+			if (independent_secrets_total_counted(c))
+				num++;
+		}
+	}
+	return num;
+}
+
 /* lightning-blake2b/bolts#17, BOLT 3:
  *  - if both peers set `option_independent_secrets`:
  *...
@@ -371,7 +402,12 @@ static u32 independent_secrets_peer_count(const struct peer *peer,
  *      that already has many such channels with it.
  *
  * Each such channel can make us store up to about 1.2 times
- * max_independent_secrets secrets, so this bounds what one peer costs. */
+ * max_independent_secrets secrets, so this bounds what one peer costs, and
+ * max_independent_secrets_channels_total what all of them do: node ids cost
+ * nothing.  The total counts only channels which have cost their opener
+ * something, so opens in flight at the same time are each accepted, and can
+ * confirm together: so channel_add_their_secret() counts again when one
+ * first stores secrets. */
 const char *independent_secrets_peer_refused(const struct lightningd *ld,
 					     const struct peer *peer,
 					     const struct channel *opening,
@@ -389,6 +425,15 @@ const char *independent_secrets_peer_refused(const struct lightningd *ld,
 			       " secrets we still store: we accept at most %u",
 			       ld->max_independent_secrets_channels);
 
+	if (ld->max_independent_secrets_channels_total != 0
+	    && independent_secrets_total_count(ld)
+	       >= ld->max_independent_secrets_channels_total)
+		return tal_fmt(tmpctx, "Too many channels with"
+			       " option_independent_secrets opened to"
+			       " us, counting those whose funding is"
+			       " confirmed and those whose secrets we"
+			       " store: we accept at most %u",
+			       ld->max_independent_secrets_channels_total);
 	return NULL;
 }
 
@@ -433,6 +478,73 @@ bool channel_their_last_secret(const struct channel *channel,
 				   secret);
 }
 
+/* How many channels other than @channel, from all peers, store their peer's
+ * secrets and count against max_independent_secrets_channels_total, leaving
+ * out those already over it. */
+static u32 independent_secrets_storing_others(const struct channel *channel)
+{
+	const struct lightningd *ld = channel->peer->ld;
+	const struct peer *p;
+	const struct channel *c;
+	struct peer_node_id_map_iter it;
+	u32 num = 0;
+
+	for (p = peer_node_id_map_first(ld->peers, &it);
+	     p;
+	     p = peer_node_id_map_next(ld->peers, &it)) {
+		list_for_each(&p->channels, c, list) {
+			if (c != channel
+			    && independent_secrets_counted(c)
+			    && c->their_secrets_in_db
+			    && !c->independent_secrets_over_total)
+				num++;
+		}
+	}
+	return num;
+}
+
+bool independent_secrets_total_full(const struct channel *channel)
+{
+	const struct lightningd *ld = channel->peer->ld;
+
+	return ld->max_independent_secrets_channels_total != 0
+		&& independent_secrets_storing_others(channel)
+		   >= ld->max_independent_secrets_channels_total;
+}
+
+/* Opens accepted while other channels' funding wasn't confirmed can confirm
+ * together, past max_independent_secrets_channels_total (see
+ * independent_secrets_peer_refused).  What costs us is storing their
+ * secrets, so when @channel first does, we count the other channels which
+ * store theirs: if they fill the total, we close it as at
+ * max_independent_secrets (see independent_secrets_cap).  Channels that are
+ * only confirmed don't count here, so idle ones can't push out a peer that
+ * uses its channel; nor do channels already over the total, so only the
+ * extra ones close.  Those store another 10% of the limit at most. */
+static void independent_secrets_check_total(struct channel *channel)
+{
+	struct lightningd *ld = channel->peer->ld;
+	u32 others;
+
+	if (!independent_secrets_counted(channel)
+	    || ld->max_independent_secrets_channels_total == 0)
+		return;
+
+	others = independent_secrets_storing_others(channel);
+	if (others < ld->max_independent_secrets_channels_total)
+		return;
+
+	log_unusual(channel->log,
+		    "Storing the peer's secrets, while %u other channels"
+		    " store theirs, filling"
+		    " max-independent-secrets-channels-total=%u:"
+		    " we will close this one",
+		    others, ld->max_independent_secrets_channels_total);
+	channel->independent_secrets_over_total = true;
+	wallet_independent_secrets_over_total_set(ld->wallet, channel->dbid,
+						  true);
+}
+
 bool channel_add_their_secret(struct channel *channel, u64 revokenum,
 			      const struct secret *secret)
 {
@@ -456,11 +568,13 @@ bool channel_add_their_secret(struct channel *channel, u64 revokenum,
 	 *       individually, together with the number of the commitment
 	 *       transaction it revokes.
 	 */
-	if (!channel->their_secrets_in_db)
+	if (!channel->their_secrets_in_db) {
 		log_info(channel->log,
 			 "Per-commitment secret %"PRIu64" doesn't fit"
 			 " a shachain: storing it, and every later one,"
 			 " individually", revokenum);
+		independent_secrets_check_total(channel);
+	}
 	/* The same db transaction as the rest of the revocation. */
 	wallet_revocation_secret_add(w, channel->dbid, revokenum, secret);
 	channel->their_secrets_in_db = true;
@@ -731,6 +845,7 @@ struct channel *new_unsaved_channel(struct peer *peer,
 	channel->independent_secrets_close_tried = false;
 	channel->independent_secrets_close_at = 0;
 	channel->independent_secrets_close_started = 0;
+	channel->independent_secrets_over_total = false;
 	channel->independent_secrets_close_timer = NULL;
 	memset(&channel->their_last_secret, 0,
 	       sizeof(channel->their_last_secret));
@@ -907,6 +1022,7 @@ struct channel *new_channel(struct peer *peer, u64 dbid,
 	channel->independent_secrets_close_tried = false;
 	channel->independent_secrets_close_at = 0;
 	channel->independent_secrets_close_started = 0;
+	channel->independent_secrets_over_total = false;
 	channel->independent_secrets_close_timer = NULL;
 	memset(&channel->their_last_secret, 0,
 	       sizeof(channel->their_last_secret));

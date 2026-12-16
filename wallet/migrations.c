@@ -1211,6 +1211,12 @@ static const struct db_migration dbmigrations[] = {
      * other. */
     {SQL("ALTER TABLE channels ADD independent_secrets_close_started BIGINT DEFAULT 0;"), NULL,
      SQL("ALTER TABLE channels DROP COLUMN independent_secrets_close_started"), NULL},
+    /* Whether other option_independent_secrets channels storing their
+     * peers' secrets filled max-independent-secrets-channels-total when this
+     * one first stored the peer's, so we close it as at
+     * max-independent-secrets. */
+    {SQL("ALTER TABLE channels ADD independent_secrets_over_total INTEGER DEFAULT 0;"), NULL,
+     SQL("ALTER TABLE channels DROP COLUMN independent_secrets_over_total"), NULL},
 };
 
 const struct db_migration *get_db_migrations(size_t *num)

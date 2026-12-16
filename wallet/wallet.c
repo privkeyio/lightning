@@ -1320,6 +1320,21 @@ void wallet_independent_secrets_close_started_set(struct wallet *w,
 	db_exec_prepared_v2(take(stmt));
 }
 
+void wallet_independent_secrets_over_total_set(struct wallet *w,
+					       u64 channel_dbid,
+					       bool over_total)
+{
+	struct db_stmt *stmt;
+
+	stmt = db_prepare_v2(w->db,
+			     SQL("UPDATE channels"
+				 " SET independent_secrets_over_total = ?"
+				 " WHERE id = ?;"));
+	db_bind_int(stmt, over_total ? 1 : 0);
+	db_bind_u64(stmt, channel_dbid);
+	db_exec_prepared_v2(take(stmt));
+}
+
 static void wallet_independent_secrets_close_load(struct wallet *w,
 						  struct channel *chan)
 {
@@ -1327,9 +1342,11 @@ static void wallet_independent_secrets_close_load(struct wallet *w,
 
 	chan->independent_secrets_close_at = 0;
 	chan->independent_secrets_close_started = 0;
+	chan->independent_secrets_over_total = false;
 	stmt = db_prepare_v2(w->db,
 			     SQL("SELECT independent_secrets_close_at"
 				 ", independent_secrets_close_started"
+				 ", independent_secrets_over_total"
 				 " FROM channels WHERE id = ?;"));
 	db_bind_u64(stmt, chan->dbid);
 	db_query_prepared(stmt);
@@ -1338,6 +1355,8 @@ static void wallet_independent_secrets_close_load(struct wallet *w,
 			= db_col_u64(stmt, "independent_secrets_close_at");
 		chan->independent_secrets_close_started
 			= db_col_u64(stmt, "independent_secrets_close_started");
+		chan->independent_secrets_over_total
+			= db_col_int(stmt, "independent_secrets_over_total") != 0;
 	}
 	tal_free(stmt);
 }

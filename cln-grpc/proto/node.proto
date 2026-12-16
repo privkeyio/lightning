@@ -3241,6 +3241,7 @@ message ListconfigsConfigs {
 	optional ListconfigsConfigsIndependentsecrets independent_secrets = 77;
 	optional ListconfigsConfigsMaxindependentsecrets max_independent_secrets = 78;
 	optional ListconfigsConfigsMaxindependentsecretschannels max_independent_secrets_channels = 79;
+	optional ListconfigsConfigsMaxindependentsecretschannelstotal max_independent_secrets_channels_total = 80;
 }
 
 message ListconfigsConfigsAddr {
@@ -3518,6 +3519,11 @@ message ListconfigsConfigsMaxindependentsecrets {
 }
 
 message ListconfigsConfigsMaxindependentsecretschannels {
+	string source = 1;
+	uint32 value_int = 2;
+}
+
+message ListconfigsConfigsMaxindependentsecretschannelstotal {
 	string source = 1;
 	uint32 value_int = 2;
 }

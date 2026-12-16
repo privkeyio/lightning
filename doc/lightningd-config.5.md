@@ -529,6 +529,28 @@ stored none.  The peer can still open channels without the add-on.  Channels we
 open aren't counted.  0 means no limit (default 1).  (Added in
 v26.06.10-blake2b.5).
 
+* **max-independent-secrets-channels-total**=*INTEGER*
+
+  Refuse a channel with `option_independent_secrets` (see
+**independent-secrets**) once all peers together have opened this many to us:
+node ids cost nothing, so **max-independent-secrets-channels** alone doesn't
+bound what many peers cost together.  This counts only channels which have
+cost their opener something: those whose funding is confirmed, and those whose
+secrets we store (until they are gone, as for
+**max-independent-secrets-channels**).  So opens that never get funded can't
+hold places.  Opens in flight at the same time are each accepted, though, and
+can confirm together: so when a channel first stores the peer's secrets, we
+count the other channels which store their peers' secrets, and if they already
+fill the limit we close it as at **max-independent-secrets**: a mutual close,
+which we make unilateral if it hasn't finished within 48 hours, or once the
+peer has had us store another 10% of **max-independent-secrets** (of 1,000,000
+if it is 0).  Channels we are closing this way don't count, so only the extra
+ones close, and nor do channels which are only confirmed, so idle ones can't
+push out one that is used.  If the limit has room for such a channel again
+before its close starts (one waiting for a lease or a splice, say), it stays
+open.  0 means no limit (default 100).
+(Added in v26.06.10-blake2b.5).
+
 * **max-dust-htlc-exposure-msat**=*MILLISATOSHI*
 
   Option which limits the total amount of sats to be allowed as dust on a channel.

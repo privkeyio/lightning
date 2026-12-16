@@ -188,6 +188,12 @@ struct channel {
 	 * we haven't).  Saved in the db, so a restart re-arms its timeout, and
 	 * no other close's. */
 	u64 independent_secrets_close_started;
+	/* Did other channels storing their peers' secrets fill
+	 * max_independent_secrets_channels_total when this one first stored
+	 * the peer's secrets?  Then we close it as at max_independent_secrets,
+	 * unless the total has room for it again before our close starts.
+	 * Saved in the db. */
+	bool independent_secrets_over_total;
 	/* Fails the channel if the mutual close we started at the cap
 	 * doesn't finish in time. */
 	struct oneshot *independent_secrets_close_timer;
@@ -1033,11 +1039,19 @@ u64 channel_their_stored_secrets(const struct channel *channel);
 bool channel_their_last_secret(const struct channel *channel,
 			       struct secret *secret);
 
+/* Do other channels, which store their peer's secrets and aren't over
+ * max_independent_secrets_channels_total themselves, fill it without
+ * @channel?  False when there is no limit. */
+bool independent_secrets_total_full(const struct channel *channel);
+
 /* Keeps the peer's per-commitment secret for commitment @revokenum, the next
  * one it owes us: in their_shachain while each one fits it, and on an
  * option_independent_secrets channel, from the first which doesn't, in the
  * db, as is every one after it.  False if it doesn't fit their_shachain on a
- * channel without option_independent_secrets: then nothing is kept. */
+ * channel without option_independent_secrets: then nothing is kept.  At the
+ * first in the db, if the peer opened the channel and other channels storing
+ * secrets fill max_independent_secrets_channels_total, it marks the channel
+ * to be closed (independent_secrets_over_total). */
 bool channel_add_their_secret(struct channel *channel, u64 revokenum,
 			      const struct secret *secret);
 
@@ -1104,9 +1118,11 @@ const char *dev_independent_secrets_refused(const struct lightningd *ld,
 
 /* Why we won't accept a channel of this type which @peer opens, or NULL if we
  * will: it has option_independent_secrets, and the peer has opened
- * max_independent_secrets_channels such channels to us, counting opens in
- * flight and closed channels whose secrets we still store.  @opening is the
- * channel being opened, if it is already in peer->channels. */
+ * max_independent_secrets_channels such channels to us, or all peers together
+ * max_independent_secrets_channels_total, counting opens in flight and closed
+ * channels whose secrets we still store.  @opening is the channel being
+ * opened, if it is already in peer->channels.  (Opens accepted at the same
+ * time can still go past the total: see channel_add_their_secret().) */
 const char *independent_secrets_peer_refused(const struct lightningd *ld,
 					     const struct peer *peer,
 					     const struct channel *opening,

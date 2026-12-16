@@ -276,6 +276,214 @@ def test_independent_secrets_channels_closing(node_factory, bitcoind):
     l1.rpc.fundchannel(l2.info['id'], 10**6)
 
 
+TOTAL_REFUSED = (r'Too many channels with option_independent_secrets opened to us, counting those whose'
+                 r' funding is confirmed and those whose secrets we store: we accept at most ')
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+def test_independent_secrets_channels_total(node_factory, bitcoind):
+    """max-independent-secrets-channels-total, 100 by default, bounds how
+    many channels with the add-on all peers together may have opened to us:
+    node ids cost nothing.  It counts only those which have cost their opener
+    something, whose funding is confirmed or whose secrets we store, so opens
+    which are never funded can't hold its places."""
+    l1, l2, l3, l4 = node_factory.get_nodes(4, opts=[{**ON,
+                                                      'max-independent-secrets-channels-total': 1,
+                                                      'max-independent-secrets-channels': 0},
+                                                     ON, ON, {}])
+    assert l2.rpc.listconfigs('max-independent-secrets-channels-total')['configs']['max-independent-secrets-channels-total']['value_int'] == 100
+    for n in (l1, l2, l2, l3, l4):
+        n.fundwallet(2 * 10**6)
+    for n in (l2, l3, l4):
+        n.rpc.connect(l1.info['id'], 'localhost', l1.port)
+
+    # l2's funding isn't confirmed, so it holds no place yet.
+    l2.rpc.fundchannel(l1.info['id'], 10**6)
+    l3.rpc.fundchannel(l1.info['id'], 10**6)
+
+    # Once they are, both count, and the next is refused.
+    bitcoind.generate_block(6, wait_for_mempool=2)
+    wait_for(lambda: all('short_channel_id' in c for c in l1.rpc.listpeerchannels()['channels']))
+    with pytest.raises(RpcError, match=TOTAL_REFUSED + r'1'):
+        l2.rpc.fundchannel(l1.info['id'], 10**6)
+    l1.daemon.wait_for_log(r'Too many channels with option_independent_secrets opened to us')
+
+    # Channels without the add-on, and those we open, aren't counted.
+    l4.rpc.fundchannel(l1.info['id'], 10**6)
+    l1.rpc.fundchannel(l3.info['id'], 10**6)
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+def test_independent_secrets_channels_total_confirmed_together(node_factory, bitcoind):
+    """Opens accepted while each other's funding isn't confirmed can confirm
+    together, past max-independent-secrets-channels-total.  So when a channel
+    first stores the peer's secrets, we count the other channels storing
+    theirs, and if they fill the total we close it as at
+    max-independent-secrets.  Channels that are only confirmed don't count,
+    so idle ones don't push out a channel that is used; nor do channels we
+    are closing for being over the total, so only the extra ones close."""
+    l1, l2, l3, l4 = node_factory.get_nodes(4, opts=[{**ON,
+                                                      'max-independent-secrets-channels-total': 1},
+                                                     SENDER, SENDER, SENDER])
+    openers = (l2, l3, l4)
+    for n in openers:
+        n.fundwallet(2 * 10**6)
+        n.rpc.connect(l1.info['id'], 'localhost', l1.port)
+    for n in openers:
+        n.rpc.fundchannel(l1.info['id'], 10**6)
+    bitcoind.generate_block(6, wait_for_mempool=3)
+    for n in openers:
+        wait_for(lambda: only_one(l1.rpc.listpeerchannels(n.info['id'])['channels'])['state'] == 'CHANNELD_NORMAL')
+        wait_for(lambda: only_one(n.rpc.listpeerchannels()['channels'])['state'] == 'CHANNELD_NORMAL')
+    sync_blockheight(bitcoind, [l1, *openers])
+
+    # Three channels count towards a total of 1, but only l2 uses its
+    # channel: l1 stores its secrets from commitment 1 on, and keeps it.
+    l2.pay(l1, 10_000_000)
+    l2.pay(l1, 10_000_000)
+    assert reported_stored(l1, l2) > 0
+    assert only_one(l1.rpc.listpeerchannels(l2.info['id'])['channels'])['state'] == 'CHANNELD_NORMAL'
+    assert not l1.daemon.is_in_log('we will close this one')
+
+    # l2 closes its channel, which still counts while its secrets are
+    # stored ...
+    l2.rpc.close(l1.info['id'])
+    bitcoind.generate_block(1, wait_for_mempool=1)
+    wait_for(lambda: only_one(l1.rpc.listpeerchannels(l2.info['id'])['channels'])['state'] == 'ONCHAIN')
+    bitcoind.generate_block(10)
+    sync_blockheight(bitcoind, [l1, l3, l4])
+
+    # ... so once l1 stores l3's secrets, l3's channel is closed.  The
+    # payment in flight still completes.
+    l3.pay(l1, 10_000_000)
+    l1.daemon.wait_for_logs([r'Storing the peer.s secrets, while 1 other channels store'
+                             r' theirs, filling max-independent-secrets-channels-total=1:'
+                             r' we will close this one',
+                             r'Over max-independent-secrets-channels-total=1: closing the channel'])
+    bitcoind.generate_block(1, wait_for_mempool=1)
+    wait_for(lambda: only_one(l1.rpc.listpeerchannels(l3.info['id'])['channels'])['state'] == 'ONCHAIN')
+    closed = only_one(l1.rpc.listpeerchannels(l3.info['id'])['channels'])
+    assert 'Over max-independent-secrets-channels-total' in [s['message'] for s in closed['state_changes']]
+
+    # l2's close is now 100 deep, so l1 forgets it; l3's is 90 deep.  l3's
+    # channel, closing for being over the total, doesn't count, so l4's
+    # stays open as l1 stores its secrets.
+    bitcoind.generate_block(89)
+    wait_for(lambda: l1.rpc.listpeerchannels(l2.info['id'])['channels'] == [])
+    assert only_one(l1.rpc.listpeerchannels(l3.info['id'])['channels'])['state'] == 'ONCHAIN'
+    sync_blockheight(bitcoind, [l1, l4])
+    l1.daemon.logs_catchup()
+    start = len(l1.daemon.logs)
+    l4.pay(l1, 10_000_000)
+    l4.pay(l1, 10_000_000)
+    assert reported_stored(l1, l4) > 0
+    assert only_one(l1.rpc.listpeerchannels(l4.info['id'])['channels'])['state'] == 'CHANNELD_NORMAL'
+    assert not l1.daemon.is_in_log(r'we will close this one', start=start)
+    assert not l1.daemon.is_in_log('closing it unilaterally')
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@pytest.mark.parametrize("case", ["raised", "locks", "backstop"])
+def test_independent_secrets_channels_total_splice_wait(node_factory, bitcoind, executor, case):
+    """A channel over max-independent-secrets-channels-total whose close
+    waits for a pending splice: if the total has room for it again by then
+    (here, raised over a restart), it isn't closed.  Otherwise it is, once
+    the splice locks, and its 10% still counts from where it was when we
+    first came to close it: the lock doesn't start another.  And if the peer
+    has us store another 10% of max-independent-secrets (here 30, so 3)
+    before the lock, the backstop closes it unilaterally."""
+    l1_opts = {**ON, 'max-independent-secrets-channels-total': 1, 'may_reconnect': True}
+    if case == "backstop":
+        l1_opts['max-independent-secrets'] = 30
+    l1, l2, l3 = node_factory.get_nodes(3, opts=[l1_opts,
+                                                 {**SENDER, 'may_reconnect': True},
+                                                 {**SENDER, 'may_reconnect': True}])
+    for n in (l2, l3):
+        n.fundwallet(2 * 10**6)
+        n.rpc.connect(l1.info['id'], 'localhost', l1.port)
+    # Both opens before either funding confirms, or the second is refused.
+    for n in (l2, l3):
+        n.rpc.fundchannel(l1.info['id'], 10**6)
+    bitcoind.generate_block(6, wait_for_mempool=2)
+    for n in (l2, l3):
+        wait_for(lambda: only_one(l1.rpc.listpeerchannels(n.info['id'])['channels'])['state'] == 'CHANNELD_NORMAL')
+        wait_for(lambda: only_one(n.rpc.listpeerchannels()['channels'])['state'] == 'CHANNELD_NORMAL')
+    sync_blockheight(bitcoind, [l1, l2, l3])
+
+    def settle13():
+        wait_for(lambda: only_one(l1.rpc.listpeerchannels(l3.info['id'])['channels'])['htlcs'] == []
+                 and only_one(l3.rpc.listpeerchannels()['channels'])['htlcs'] == [])
+
+    # l2's channel stores secrets first, and so fills the total.
+    l2.pay(l1, 10_000_000)
+    l2.pay(l1, 10_000_000)
+    assert reported_stored(l1, l2) > 0
+
+    # l3 splices, and while the splice is pending l1 starts storing its
+    # secrets: over the total, but the close waits for the splice.
+    splice_txid = splice_in(l3, l1)
+    pay_direct(l3, l1, 10_000_000)
+    pay_direct(l3, l1, 10_000_000)
+    settle13()
+    l1.daemon.wait_for_log(r'Over max-independent-secrets-channels-total=1, but a splice'
+                           r' is pending: closing once it locks')
+
+    def over_total_row():
+        return only_one([r for r in l1.db_query('SELECT independent_secrets_over_total,'
+                                                ' independent_secrets_close_at FROM channels')
+                         if r['independent_secrets_close_at'] != 0
+                         or r['independent_secrets_over_total'] != 0])
+    close_at = over_total_row()['independent_secrets_close_at']
+    assert over_total_row()['independent_secrets_over_total'] == 1
+    assert 0 < close_at < reported_stored(l1, l3)
+
+    if case == "backstop":
+        # The next payment has l3 revoke the commitment that makes it 3
+        # since then: it never settles, as the channel closes with it on.
+        executor.submit(pay_direct, l3, l1, 10_000_000)
+        l1.daemon.wait_for_log(r"Stored [0-9]+ of the peer.s per-commitment secrets, 3 since"
+                               r" we started closing it, and the channel still isn't closed:"
+                               r" closing it unilaterally")
+        assert reported_stored(l1, l3) == close_at + 3
+        wait_for(lambda: only_one(l1.rpc.listpeerchannels(l3.info['id'])['channels'])['state']
+                 == 'AWAITING_UNILATERAL')
+        assert not l1.daemon.is_in_log(r'closing the channel')
+        return
+
+    if case == "raised":
+        l1.stop()
+        l1.daemon.opts['max-independent-secrets-channels-total'] = 2
+        l1.start()
+        for n in (l2, l3):
+            wait_for(lambda: only_one(l1.rpc.listpeerchannels(n.info['id'])['channels'])['peer_connected'])
+        # At its next revocation, it has room.
+        pay_direct(l3, l1, 10_000_000)
+        settle13()
+        l1.daemon.wait_for_log(r'max-independent-secrets-channels-total=2 has room for this'
+                               r' channel now: not closing it after all')
+        assert l1.db_query('SELECT independent_secrets_close_at FROM channels'
+                           ' WHERE independent_secrets_over_total != 0') == []
+    else:
+        pay_direct(l3, l1, 10_000_000)
+        settle13()
+
+    bitcoind.generate_block(6, wait_for_mempool=splice_txid)
+    if case == "raised":
+        sync_blockheight(bitcoind, [l1, l3])
+        wait_for(lambda: only_one(l1.rpc.listpeerchannels(l3.info['id'])['channels'])['state'] == 'CHANNELD_NORMAL')
+        pay_direct(l3, l1, 10_000_000)
+        settle13()
+        assert only_one(l1.rpc.listpeerchannels(l3.info['id'])['channels'])['state'] == 'CHANNELD_NORMAL'
+        assert not l1.daemon.is_in_log(r'closing the channel')
+    else:
+        l1.daemon.wait_for_log(r'Over max-independent-secrets-channels-total=1: closing the channel')
+        assert over_total_row()['independent_secrets_close_at'] == close_at
+    assert not l1.daemon.is_in_log('closing it unilaterally')
+
+
 @pytest.mark.parametrize("bit", [OPT_INDEPENDENT_SECRETS + 1, OPT_INDEPENDENT_SECRETS])
 def test_independent_secrets_plugin_featurebits(node_factory, bit):
     """A plugin's featurebits can't turn it on behind --independent-secrets'

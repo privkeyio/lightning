@@ -670,6 +670,15 @@ void wallet_independent_secrets_close_started_set(struct wallet *w,
 						  u64 started);
 
 /**
+ * wallet_independent_secrets_over_total_set -- save whether other channels
+ * storing their peers' secrets fill max-independent-secrets-channels-total
+ * without this one, which stores the peer's too, so we close it.
+ */
+void wallet_independent_secrets_over_total_set(struct wallet *w,
+					       u64 channel_dbid,
+					       bool over_total);
+
+/**
  * wallet_revocation_secret_get -- look up the per-commitment secret for a
  * revoked commitment of the peer's on an option_independent_secrets channel.
  * @w: the wallet

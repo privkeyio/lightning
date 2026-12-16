@@ -1942,6 +1942,131 @@ static bool test_independent_secrets_storage(struct lightningd *ld,
 	return true;
 }
 
+/* Gives @c the peer's first two secrets, the second of which doesn't fit a
+ * shachain, so @c stores it in the db, and says whether that marked @c over
+ * max_independent_secrets_channels_total, in memory and in the db. */
+static bool stores_over_total(struct wallet *w, struct channel *c,
+			      bool *over_total)
+{
+	struct secret secrets[2];
+	struct channel loaded;
+
+	secrets[0] = secret_from_hex("02a40c85b6f28da08dfdbe0926c53fab2de6d28c10301f8f7c4073d5e42e3148");
+	secrets[1] = secret_from_hex("c7518c8ae4660ed02894df8976fa1a3659c1a8b4b5bec0c4b872abeba4cb8964");
+	CHECK(channel_add_their_secret(c, 0, &secrets[0]));
+	CHECK(!c->their_secrets_in_db);
+	CHECK(!c->independent_secrets_over_total);
+	CHECK(channel_add_their_secret(c, 1, &secrets[1]));
+	CHECK(c->their_secrets_in_db);
+	CHECK(!wallet_err);
+
+	memset(&loaded, 0, sizeof(loaded));
+	loaded.dbid = c->dbid;
+	wallet_independent_secrets_close_load(w, &loaded);
+	CHECK(loaded.independent_secrets_over_total
+	      == c->independent_secrets_over_total);
+	*over_total = c->independent_secrets_over_total;
+	return true;
+}
+
+/* A peer's channel which first stores secrets when other channels storing
+ * theirs fill max_independent_secrets_channels_total is marked to be closed.
+ * Channels that are only confirmed, and those already marked, don't count. */
+static struct channel *storing_channel(const tal_t *ctx, struct wallet *w,
+				       struct peer *p, enum side opener)
+{
+	struct channel *c = new_independent_secrets_channel(ctx, w, p);
+
+	c->opener = opener;
+	list_add_tail(&p->channels, &c->list);
+	return c;
+}
+
+static bool test_independent_secrets_over_total(struct lightningd *ld,
+						const tal_t *ctx, bool bip86)
+{
+	struct wallet *w = create_test_wallet(ld, ctx, bip86);
+	struct wireaddr_internal addr;
+	struct channel *idle, *first, *marked, *c;
+	struct peer *p;
+	struct pubkey pk;
+	struct node_id id;
+	bool over;
+
+	pubkey_from_der(tal_hexdata(w, "02a1633cafcc01ebfb6d78e39f687a1f0995c62fc95f51ead10a02ee0be551b5dc", 66), 33, &pk);
+	node_id_from_pubkey(&id, &pk);
+	assert(parse_wireaddr_internal(tmpctx, "localhost:1234", 0, false, &addr) == NULL);
+	p = new_peer(ld, 0, &id, &addr, NULL, NULL, false);
+
+	db_begin_transaction(w->db);
+	CHECK(!wallet_err);
+
+	/* One the peer opened, confirmed but idle: it counts when we're
+	 * offered another, but not here. */
+	idle = new_independent_secrets_channel(ctx, w, p);
+	idle->opener = REMOTE;
+	idle->scid = tal(idle, struct short_channel_id);
+	*idle->scid = random_scid();
+	list_add_tail(&p->channels, &idle->list);
+
+	/* So with room for one, the first to store isn't marked... */
+	ld->max_independent_secrets_channels_total = 1;
+	first = storing_channel(ctx, w, p, REMOTE);
+	CHECK(stores_over_total(w, first, &over));
+	CHECK(!over);
+
+	/* ... but the next is. */
+	marked = storing_channel(ctx, w, p, REMOTE);
+	CHECK(stores_over_total(w, marked, &over));
+	CHECK(over);
+
+	/* With room for two, the marked one doesn't count: the next isn't. */
+	ld->max_independent_secrets_channels_total = 2;
+	c = storing_channel(ctx, w, p, REMOTE);
+	CHECK(stores_over_total(w, c, &over));
+	CHECK(!over);
+
+	/* The marked one would still be over, but not with room for three,
+	 * nor with no limit. */
+	CHECK(independent_secrets_total_full(marked));
+	ld->max_independent_secrets_channels_total = 3;
+	CHECK(!independent_secrets_total_full(marked));
+	ld->max_independent_secrets_channels_total = 0;
+	CHECK(!independent_secrets_total_full(marked));
+
+	/* Not one we opened, nor with no limit. */
+	ld->max_independent_secrets_channels_total = 1;
+	c = storing_channel(ctx, w, p, LOCAL);
+	CHECK(stores_over_total(w, c, &over));
+	CHECK(!over);
+
+	ld->max_independent_secrets_channels_total = 0;
+	c = storing_channel(ctx, w, p, REMOTE);
+	CHECK(stores_over_total(w, c, &over));
+	CHECK(!over);
+
+	/* The mark can be cleared again. */
+	wallet_independent_secrets_over_total_set(w, marked->dbid, false);
+	{
+		struct channel loaded;
+
+		memset(&loaded, 0, sizeof(loaded));
+		loaded.dbid = marked->dbid;
+		loaded.independent_secrets_over_total = true;
+		wallet_independent_secrets_close_load(w, &loaded);
+		CHECK(!loaded.independent_secrets_over_total);
+	}
+
+	db_commit_transaction(w->db);
+	CHECK(!wallet_err);
+
+	/* Normally freed by destroy_channel, but we don't call that */
+	while ((c = list_pop(&p->channels, struct channel, list)) != NULL)
+		tal_free(c);
+	tal_free(p);
+	return true;
+}
+
 static int count_inflights(struct wallet *w, u64 channel_dbid)
 {
 	struct db_stmt *stmt;
@@ -2515,6 +2640,7 @@ int main(int argc, const char *argv[])
 	ld->peers_by_dbid = tal(ld, struct peer_dbid_map);
 	peer_dbid_map_init(ld->peers_by_dbid);
 	ld->rr_counter = 0;
+	ld->max_independent_secrets_channels_total = 0;
 	node_id_from_hexstr("02a1633cafcc01ebfb6d78e39f687a1f0995c62fc95f51ead10a02ee0be551b5dc", 66, &ld->our_nodeid);
 	/* Accessed in peer destructor sanity check */
 	ld->htlcs_in = tal(ld, struct htlc_in_map);
@@ -2536,6 +2662,7 @@ int main(int argc, const char *argv[])
 			ok &= test_channel_crud(ld, tmpctx, bip86);
 			ok &= test_channel_revocation_secrets(ld, tmpctx, bip86);
 			ok &= test_independent_secrets_storage(ld, tmpctx, bip86);
+			ok &= test_independent_secrets_over_total(ld, tmpctx, bip86);
 			ok &= test_channel_inflight_crud(ld, tmpctx, bip86);
 			ok &= test_channel_config_crud(ld, tmpctx, bip86);
 			ok &= test_channel_inflight_crud(ld, tmpctx, bip86);
