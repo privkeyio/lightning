@@ -3171,3 +3171,70 @@ def test_splice_out_all_opener_keeps_fee(node_factory, bitcoind):
     channel = only_one(l1.rpc.listpeerchannels()['channels'])
     assert channel['to_us_msat'] == 10583000
     assert channel['total_msat'] == 10583000
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+def test_splice_close_while_quiescent(node_factory, bitcoind):
+    """A close requested while we're quiescent for a splice that hasn't
+    started disconnects to end quiescence, so the shutdown goes out at the
+    reestablish instead of waiting for the peer to give up."""
+    l1, l2 = node_factory.line_graph(2, fundamount=1000000, wait_for_announce=True,
+                                     opts={'may_reconnect': True,
+                                           'allow_warning': True})
+    chan_id = l1.get_channel_id(l2)
+
+    l1.rpc.stfu_channels([chan_id])
+    assert l1.rpc.close(l2.info['id'])['type'] == 'mutual'
+    assert l1.daemon.is_in_log('Peer transient failure in CHANNELD_SHUTTING_DOWN: channeld sent Channel is closing')
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+def test_splice_close_while_negotiating(node_factory, bitcoind):
+    """A close requested mid-splice, before the commitments are exchanged,
+    drops the splice rather than waiting for the peer to give up."""
+    l1, l2 = node_factory.line_graph(2, fundamount=1000000, wait_for_announce=True,
+                                     opts={'may_reconnect': True,
+                                           'allow_warning': True})
+    chan_id = l1.get_channel_id(l2)
+
+    funds_result = l1.rpc.fundpsbt("111722sat", 0, 0, excess_as_change=True)
+    result = l1.rpc.splice_init(chan_id, 100000, funds_result['psbt'])
+    result = l1.rpc.splice_update(chan_id, result['psbt'])
+    assert result['commitments_secured'] is False
+
+    assert l1.rpc.close(l2.info['id'])['type'] == 'mutual'
+    assert l1.daemon.is_in_log('Peer transient failure in CHANNELD_SHUTTING_DOWN: channeld sent Channel is closing')
+    assert l1.db_query("SELECT * FROM channel_funding_inflights;") == []
+    assert l2.db_query("SELECT * FROM channel_funding_inflights;") == []
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+def test_splice_close_after_commitments(node_factory, bitcoind, executor):
+    """Once the commitments are exchanged the peer may have sent
+    tx_signatures and would fail the channel on a tx_abort, so a close
+    waits for the splice to finish and lock instead."""
+    l1, l2 = node_factory.line_graph(2, fundamount=1000000, wait_for_announce=True)
+    chan_id = l1.get_channel_id(l2)
+
+    funds_result = l1.rpc.fundpsbt("111722sat", 0, 0, excess_as_change=True)
+    result = l1.rpc.splice_init(chan_id, 100000, funds_result['psbt'])
+    result = l1.rpc.splice_update(chan_id, result['psbt'])
+    result = l1.rpc.splice_update(chan_id, result['psbt'])
+    assert result['commitments_secured'] is True
+
+    fut = executor.submit(l1.rpc.close, l2.info['id'])
+    wait_for(lambda: only_one(l1.rpc.listpeerchannels()['channels'])['state'] == 'CHANNELD_SHUTTING_DOWN')
+
+    result = l1.rpc.signpsbt(result['psbt'])
+    l1.rpc.splice_signed(chan_id, result['signed_psbt'])
+    bitcoind.generate_block(6, wait_for_mempool=1)
+
+    assert fut.result(TIMEOUT)['type'] == 'mutual'
+    assert not l1.daemon.is_in_log('tx_abort')
+    assert not l2.daemon.is_in_log('tx_abort')
