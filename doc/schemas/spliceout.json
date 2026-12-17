@@ -63,6 +63,12 @@
       }
     }
   },
+  "errors": [
+    "The following error codes may occur:",
+    "",
+    "- -32602: The splice failed before it was signed: a bad parameter, or an error from a command it calls on the way, such as lightning-splice\\_init(7), whose message it gives.",
+    "- Any error of lightning-splice\\_signed(7), with its code and *data*: in particular 364, when the splice failed after our signatures were saved, or broadcasting it failed, so it may still confirm. Its *data* has the splice's *txid* and, if broadcasting it failed, the signed *tx* and its *psbt*, to broadcast by hand."
+  ],
   "usage": [
     "`spliceout` is the command take funds from a channel. It takes `amount` funds from the specified `channel` and puts them somewhere.",
     "",

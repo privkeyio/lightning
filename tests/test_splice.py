@@ -1,6 +1,6 @@
 from fixtures import *  # noqa: F401,F403
 from pathlib import Path
-from pyln.client import Millisatoshi
+from pyln.client import Millisatoshi, RpcError
 import pytest
 import re
 import unittest
@@ -968,3 +968,42 @@ def test_splice_aggravated_close(node_factory, bitcoind, chainparams, restart_no
 
     state_change_re = re.compile(r'State changed from \S+ to FUNDING_SPEND_SEEN')
     assert len([l for l in l2.daemon.logs if state_change_re.search(l)]) == 1
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@pytest.mark.parametrize("command", ["dev-splice", "splicein", "spliceout"])
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+def test_script_splice_signed_error_passed_on(node_factory, bitcoind, command):
+    """dev-splice, splicein and spliceout pass splice_signed's error code and
+    data on: when the broadcast fails, 364 (the splice may still confirm),
+    with the signed splice to broadcast by hand."""
+    l1, l2 = node_factory.line_graph(2, fundamount=1000000, wait_for_announce=True)
+    chan_id = l1.get_channel_id(l2)
+
+    def failing_sendrawtransaction(r):
+        return {'id': r['id'], 'result': None,
+                'error': {'code': -26, 'message': 'min relay fee not met'}}
+
+    # Both nodes broadcast the splice once it's signed: neither gets it out.
+    for n in (l1, l2):
+        n.daemon.rpcproxy.mock_rpc('sendrawtransaction',
+                                   failing_sendrawtransaction)
+
+    with pytest.raises(RpcError, match=r'error broadcasting it') as err:
+        if command == "dev-splice":
+            l1.rpc.splice(f"wallet -> 100000+fee; 100000 -> {chan_id}")
+        elif command == "splicein":
+            l1.rpc.splicein(chan_id, "100000")
+        else:
+            l1.rpc.spliceout(chan_id, "100000")
+    assert err.value.error['code'] == 364
+    data = err.value.error['data']
+    assert bitcoind.rpc.decoderawtransaction(data['tx'])['txid'] == data['txid']
+
+    for n in (l1, l2):
+        n.daemon.rpcproxy.mock_rpc('sendrawtransaction', None)
+    bitcoind.rpc.sendrawtransaction(data['tx'])
+    bitcoind.generate_block(6, wait_for_mempool=data['txid'])
+    l1.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
+    l2.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')

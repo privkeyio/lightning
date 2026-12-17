@@ -18,6 +18,8 @@ struct abort_pkg {
 	struct splice_cmd *splice_cmd;
 	enum jsonrpc_errcode code;
 	char *str;
+	/* The error's data, as JSON, or NULL */
+	char *data;
 };
 
 static const char *cmd_state_string(enum splice_cmd_state state)
@@ -97,6 +99,10 @@ static struct command_result *make_error(struct command *cmd,
 	struct json_stream *response = jsonrpc_stream_fail(cmd,
 							   abort_pkg->code,
 							   str ?: phase);
+
+	if (abort_pkg->data)
+		json_add_jsonstr(response, "data", abort_pkg->data,
+				 strlen(abort_pkg->data));
 
 	if (splice_cmd->debug_log) {
 		json_array_start(response, "log");
@@ -205,6 +211,7 @@ static struct command_result *do_fail(struct command *cmd,
 	abort_pkg->splice_cmd = tal_steal(abort_pkg, splice_cmd);
 	abort_pkg->str = tal_strdup(abort_pkg, str);
 	abort_pkg->code = code;
+	abort_pkg->data = NULL;
 
 	req = jsonrpc_request_start(cmd, "abort_channels",
 				    abort_get_result, abort_get_error, abort_pkg);
@@ -1221,6 +1228,7 @@ static struct command_result *splice_signed_error_pkg(struct command *cmd,
 {
 	struct splice_cmd *splice_cmd = pkg->splice_cmd;
 	struct abort_pkg *abort_pkg;
+	const jsmntok_t *code_tok, *data_tok;
 
 	splice_cmd->wetrun = false;
 
@@ -1228,7 +1236,17 @@ static struct command_result *splice_signed_error_pkg(struct command *cmd,
 	abort_pkg->splice_cmd = tal_steal(abort_pkg, pkg->splice_cmd);
 	abort_pkg->str = tal_strndup(abort_pkg, buf + error->start,
 				     error->end - error->start);
-	abort_pkg->code = -1;
+	/* Pass splice_signed's code and data on: 364 (the splice may still
+	 * confirm) and its txid matter to our caller. */
+	code_tok = json_get_member(buf, error, "code");
+	if (!code_tok
+	    || !json_to_jsonrpc_errcode(buf, code_tok, &abort_pkg->code))
+		abort_pkg->code = -1;
+	data_tok = json_get_member(buf, error, "data");
+	abort_pkg->data = data_tok
+		? tal_strndup(abort_pkg, json_tok_full(buf, data_tok),
+			      json_tok_full_len(data_tok))
+		: NULL;
 
 	tal_free(pkg);
 
@@ -1299,6 +1317,7 @@ static struct command_result *handle_wetrun(struct command *cmd,
 	abort_pkg = tal(cmd->plugin, struct abort_pkg);
 	abort_pkg->splice_cmd = tal_steal(abort_pkg, splice_cmd);
 	abort_pkg->str = NULL;
+	abort_pkg->data = NULL;
 
 	req = jsonrpc_request_start(cmd, "abort_channels",
 				    abort_get_result, abort_get_error, abort_pkg);

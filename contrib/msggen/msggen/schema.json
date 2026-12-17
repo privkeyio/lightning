@@ -12304,6 +12304,12 @@
           }
         }
       },
+      "errors": [
+        "The following error codes may occur:",
+        "",
+        "- -32602: The splice failed before it was signed: a bad parameter, or an error from a command it calls on the way, such as lightning-splice\\_init(7), whose message it gives.",
+        "- Any error of lightning-splice\\_signed(7), with its code and *data*: in particular 364, when the splice failed after our signatures were saved, or broadcasting it failed, so it may still confirm. Its *data* has the splice's *txid* and, if broadcasting it failed, the signed *tx* and its *psbt*, to broadcast by hand."
+      ],
       "usage": [
         "The primary method is to make a `script` containing one or more splice actions",
         "that will be merged into a single transaction. If possible the entire operation",
@@ -20711,6 +20717,29 @@
                   }
                 }
               },
+              "splice-sigs-wait": {
+                "added": "v26.06.10-blake2b.5",
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "value_int",
+                  "source"
+                ],
+                "properties": {
+                  "value_int": {
+                    "type": "u32",
+                    "description": [
+                      "Field from config or cmdline, or default."
+                    ]
+                  },
+                  "source": {
+                    "type": "string",
+                    "description": [
+                      "Source of configuration setting."
+                    ]
+                  }
+                }
+              },
               "min-capacity-sat": {
                 "type": "object",
                 "additionalProperties": false,
@@ -21814,6 +21843,10 @@
               },
               "max-dust-htlc-exposure-msat": {
                 "value_msat": 50000000,
+                "source": "default"
+              },
+              "splice-sigs-wait": {
+                "value_int": 60,
                 "source": "default"
               },
               "min-capacity-sat": {
@@ -35264,6 +35297,20 @@
           }
         }
       },
+      "errors": [
+        "The following error codes may occur:",
+        "",
+        "- 351: The channel is disconnected, or channeld isn't running for it yet.",
+        "- 352: No channel with *channel_id*.",
+        "- 353: The channel isn't in a state to splice.",
+        "- 354: The peer doesn't support splicing.",
+        "- 355: Another splice command is still running on the channel.",
+        "- 356: The PSBT is invalid.",
+        "- 358: channeld can't sign the splice now, or the PSBT is missing a signature.",
+        "- 362: The peer aborted the splice before our signatures went out, so this splice can't confirm. After an RBF, an earlier version that the peer holds our signatures for still can.",
+        "- 363: The splice failed before our signatures were saved, so this splice can't confirm. After an RBF, an earlier version that the peer holds our signatures for still can.",
+        "- 364: The splice failed after our signatures were saved, or broadcasting it failed: the peer may hold them, so the splice may still confirm. The error's *data* has its *txid* and, if broadcasting it failed, the signed *tx* and its *psbt*, to broadcast by hand."
+      ],
       "usage": [
         "In this example we funded the psbt from our lightning node, so we can use the lightning node to sign for its funds.",
         "",
@@ -35576,6 +35623,12 @@
           }
         }
       },
+      "errors": [
+        "The following error codes may occur:",
+        "",
+        "- -32602: The splice failed before it was signed: a bad parameter, or an error from a command it calls on the way, such as lightning-splice\\_init(7), whose message it gives.",
+        "- Any error of lightning-splice\\_signed(7), with its code and *data*: in particular 364, when the splice failed after our signatures were saved, or broadcasting it failed, so it may still confirm. Its *data* has the splice's *txid* and, if broadcasting it failed, the signed *tx* and its *psbt*, to broadcast by hand."
+      ],
       "usage": [
         "`splicein` is the command to add funds to a channel. It takes `amount` funds from your onchain wallet and places them into `channel`."
       ],
@@ -35654,6 +35707,12 @@
           }
         }
       },
+      "errors": [
+        "The following error codes may occur:",
+        "",
+        "- -32602: The splice failed before it was signed: a bad parameter, or an error from a command it calls on the way, such as lightning-splice\\_init(7), whose message it gives.",
+        "- Any error of lightning-splice\\_signed(7), with its code and *data*: in particular 364, when the splice failed after our signatures were saved, or broadcasting it failed, so it may still confirm. Its *data* has the splice's *txid* and, if broadcasting it failed, the signed *tx* and its *psbt*, to broadcast by hand."
+      ],
       "usage": [
         "`spliceout` is the command take funds from a channel. It takes `amount` funds from the specified `channel` and puts them somewhere.",
         "",
