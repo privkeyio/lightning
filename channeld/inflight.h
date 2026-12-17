@@ -24,6 +24,9 @@ struct inflight {
 	bool i_sent_sigs;
 	/* The feerate the splice tx was negotiated at */
 	u32 feerate;
+	/* The max_htlc_value_in_flight the peer set for this attempt
+	 * (lightning-blake2b/bolts#20), or 0 if it set none. */
+	struct amount_msat remote_max_htlc_inflight;
 };
 
 struct inflight *fromwire_inflight(const tal_t *ctx, const u8 **cursor, size_t *max);
