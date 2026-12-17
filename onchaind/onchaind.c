@@ -860,34 +860,6 @@ static void unknown_spend(struct tracked_output *out,
 		     fmt_bitcoin_txid(tmpctx, &tx_parts->txid));
 }
 
-static u64 unmask_commit_number(const struct tx_parts *tx,
-				uint32_t locktime,
-				enum side opener,
-				const struct pubkey *local_payment_basepoint,
-				const struct pubkey *remote_payment_basepoint)
-{
-	u64 obscurer;
-	const struct pubkey *keys[NUM_SIDES];
-	keys[LOCAL] = local_payment_basepoint;
-	keys[REMOTE] = remote_payment_basepoint;
-
-	/* BOLT #3:
-	 *
-	 * The 48-bit commitment number is obscured by `XOR` with the lower 48 bits of...
-	 */
-	obscurer = commit_number_obscurer(keys[opener], keys[!opener]);
-
-	/* BOLT #3:
-	 *
-	 * * locktime: upper 8 bits are 0x20, lower 24 bits are the lower 24 bits of the obscured commitment number
-	 *...
-	 * * `txin[0]` sequence: upper 8 bits are 0x80, lower 24 bits are upper 24 bits of the obscured commitment number
-	 */
-	return ((locktime & 0x00FFFFFF)
-		| (tx->inputs[0]->sequence & (u64)0x00FFFFFF) << 24)
-		^ obscurer;
-}
-
 static bool is_mutual_close(const struct tx_parts *tx,
 			    uint32_t locktime,
 			    const u8 *local_scriptpubkey,
@@ -3576,6 +3548,8 @@ int main(int argc, char *argv[])
 	enum side opener;
 	struct basepoints basepoints[NUM_SIDES];
 	struct shachain shachain;
+	u64 revocations;
+	struct secret *revocation_secret;
 	struct tx_parts *tx;
 	struct tracked_output **outs;
 	struct bitcoin_outpoint funding;
@@ -3622,7 +3596,9 @@ int main(int argc, char *argv[])
 				   &static_remotekey_start[REMOTE],
 				   &option_anchor_outputs,
 				   &option_anchors_zero_fee_htlc_tx,
-				   &min_relay_feerate)) {
+				   &min_relay_feerate,
+				   &revocations,
+				   &revocation_secret)) {
 		master_badmsg(WIRE_ONCHAIND_INIT, msg);
 	}
 
@@ -3679,13 +3655,15 @@ int main(int argc, char *argv[])
 		 *    *latest commitment transaction*.
 		 */
 		struct secret revocation_preimage;
-		commit_num = unmask_commit_number(tx, locktime, opener,
+		commit_num = unmask_commit_number(locktime,
+						  tx->inputs[0]->sequence,
+						  opener,
 						  &basepoints[LOCAL].payment,
 						  &basepoints[REMOTE].payment);
 
 		status_debug("commitnum = %"PRIu64
 			     ", revocations_received = %"PRIu64,
-			     commit_num, revocations_received(&shachain));
+			     commit_num, revocations);
 
 		if (is_local_commitment(&tx->txid, &our_broadcast_txid))
 			handle_our_unilateral(tx, tx_blockheight,
@@ -3700,8 +3678,13 @@ int main(int argc, char *argv[])
 		 * *outdated commitment transaction* (presumably, a prior
 		 * version, which is more in its favor).
 		 */
-		else if (shachain_get_secret(&shachain, commit_num,
-					     &revocation_preimage)) {
+		else if (revocation_secret
+			 || shachain_get_secret(&shachain, commit_num,
+						&revocation_preimage)) {
+			/* With option_independent_secrets, lightningd gives
+			 * us the secret if it isn't in the shachain. */
+			if (revocation_secret)
+				revocation_preimage = *revocation_secret;
 			handle_their_cheat(tx,
 					   tx_blockheight,
 					   &revocation_preimage,
@@ -3717,14 +3700,14 @@ int main(int argc, char *argv[])
 		 * the *remote node's* commitment transaction; hence, the
 		 * local node is required to handle both.
 		 */
-		} else if (commit_num == revocations_received(&shachain)) {
+		} else if (commit_num == revocations) {
 			status_debug("Their unilateral tx, old commit point");
 			handle_their_unilateral(tx, tx_blockheight,
 						&old_remote_per_commit_point,
 						basepoints,
 						opener,
 						outs);
-		} else if (commit_num == revocations_received(&shachain) + 1) {
+		} else if (commit_num == revocations + 1) {
 			status_debug("Their unilateral tx, new commit point");
 			handle_their_unilateral(tx, tx_blockheight,
 						&remote_per_commit_point,

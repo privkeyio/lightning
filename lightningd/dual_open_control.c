@@ -719,6 +719,7 @@ openchannel2_hook_cb(struct openchannel2_payload *payload STEALS)
 
 	/* Channel open is currently in progress elsewhere! */
 	if (channel->open_attempt) {
+		channel->independent_secrets_offer = false;
 		msg = towire_dualopend_fail(NULL, "Already initiated channel"
 					    " open");
 		log_debug(dualopend->ld->log,
@@ -729,6 +730,7 @@ openchannel2_hook_cb(struct openchannel2_payload *payload STEALS)
 	tal_del_destructor2(dualopend, openchannel2_remove_dualopend, payload);
 
 	if (payload->err_msg) {
+		channel->independent_secrets_offer = false;
 		log_debug(dualopend->ld->log,
 			  "openchannel2 hook rejects and says '%s'",
 			  payload->err_msg);
@@ -2296,6 +2298,7 @@ static void accepter_got_offer(struct subd *dualopend,
 			       const u8 *msg)
 {
 	struct openchannel2_payload *payload;
+	const char *err;
 
 	if (channel->open_attempt) {
 		subd_send_msg(dualopend,
@@ -2336,6 +2339,18 @@ static void accepter_got_offer(struct subd *dualopend,
 		return;
 	}
 
+	err = dev_independent_secrets_refused(dualopend->ld,
+					      payload->channel_type);
+	if (!err)
+		err = independent_secrets_peer_refused(dualopend->ld,
+						       channel->peer, channel,
+						       payload->channel_type);
+	if (err) {
+		subd_send_msg(dualopend, take(towire_dualopend_fail(NULL, err)));
+		tal_free(payload);
+		return;
+	}
+
 	/* Don't allow opening if we don't know any fees; even if
 	 * ignore-feerates is set. */
 	if (unknown_feerates(dualopend->ld->topology)) {
@@ -2361,6 +2376,11 @@ static void accepter_got_offer(struct subd *dualopend,
 	else
 		payload->channel_max = chainparams->max_funding;
 
+	/* Count it from now, so another open from the peer meanwhile sees
+	 * it. */
+	channel->independent_secrets_offer
+		= channel_type_has(payload->channel_type,
+				   OPT_INDEPENDENT_SECRETS);
 	tal_add_destructor2(dualopend, openchannel2_remove_dualopend, payload);
 	plugin_hook_call_openchannel2(dualopend->ld, NULL, payload);
 }
@@ -3506,6 +3526,7 @@ static struct command_result *json_openchannel_init(struct command *cmd,
 	struct peer *peer;
 	struct amount_sat psbt_val;
 	struct command_result *res;
+	const char *err;
 
 	info->cmd = cmd;
 	if (!param_check(cmd, buffer, params,
@@ -3571,11 +3592,21 @@ static struct command_result *json_openchannel_init(struct command *cmd,
 	if (!info->ctype)
 		info->ctype = desired_channel_type(info, cmd->ld->our_features,
 						   peer->their_features);
-	/* We require the unified signer on new channels, so add it to a
-	 * caller-supplied type rather than refusing the request. */
-	else if (feature_offered(cmd->ld->our_features->bits[INIT_FEATURE],
-				 OPT_UNIFIED_SIGS))
-		channel_type_set_unified_sigs(info->ctype);
+	else {
+		/* We require the unified signer on new channels, so add it
+		 * to a caller-supplied type rather than refusing the
+		 * request. */
+		if (feature_offered(cmd->ld->our_features->bits[INIT_FEATURE],
+				    OPT_UNIFIED_SIGS))
+			channel_type_set_unified_sigs(info->ctype);
+		/* option_independent_secrets changes which secrets we
+		 * accept, not the commitment, so it joins whenever both of us
+		 * have it. */
+		if (feature_negotiated(cmd->ld->our_features,
+				       peer->their_features,
+				       OPT_INDEPENDENT_SECRETS))
+			channel_type_set_independent_secrets(info->ctype);
+	}
 
 	if (!cmd->ld->dev_any_channel_type &&
 	    !channel_type_accept(tmpctx,
@@ -3584,6 +3615,14 @@ static struct command_result *json_openchannel_init(struct command *cmd,
 		return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
 				    "channel_type not supported");
 	}
+
+	err = independent_secrets_unnegotiated(cmd->ld, peer, info->ctype);
+	if (err)
+		return command_fail(cmd, JSONRPC2_INVALID_PARAMS, "%s", err);
+
+	err = dev_independent_secrets_refused(cmd->ld, info->ctype);
+	if (err)
+		return command_fail(cmd, JSONRPC2_INVALID_PARAMS, "%s", err);
 
 	/* BOLT #2:
 	 *  - if both nodes advertised `option_support_large_channel`:

@@ -289,6 +289,12 @@ struct lightningd {
 
 	/* Any channels which are already closed */
 	struct closed_channel_map *closed_channels;
+	/* Closed channels whose stored option_independent_secrets secrets
+	 * we are deleting, a batch at a time (independent_secrets_prune). */
+	struct independent_secrets_prune *independent_secrets_prunes;
+	struct oneshot *independent_secrets_prune_timer;
+	/* How many of them to delete at a time. */
+	u64 dev_independent_secrets_prune_batch;
 
 	/* 2, unless overridden by --dev-fd-limit-multiplier */
 	u32 fd_limit_multiplier;
@@ -426,6 +432,25 @@ struct lightningd {
 	bool dev_hsmd_no_preapprove_check;
 	bool dev_hsmd_fail_preapprove;
 	bool dev_hsmd_warn_on_overgrind;
+	/* Generate our per-commitment secrets without a shachain, to
+	 * exercise a peer's option_independent_secrets. */
+	bool dev_hsmd_independent_secrets_sender;
+	/* ...even on channels without the add-on, to show they fail. */
+	bool dev_independent_secrets_any_channel;
+
+	/* On an option_independent_secrets channel, how many of the peer's
+	 * secrets we store one by one before we close it (0: no limit). */
+	u64 max_independent_secrets;
+	/* How many channels with option_independent_secrets one peer may
+	 * have opened to us, counting opens in flight and closed channels
+	 * whose secrets we still store (0: no limit). */
+	u32 max_independent_secrets_channels;
+	/* And how many all peers together may have, counting only those
+	 * whose funding is confirmed or whose secrets we store (0: no limit). */
+	u32 max_independent_secrets_channels_total;
+	/* How long the mutual close we start at that limit may take before
+	 * we close the channel unilaterally, in seconds. */
+	u32 dev_independent_secrets_close_timeout;
 
 	/* Tell connectd not to talk after handshake */
 	bool dev_handshake_no_reply;

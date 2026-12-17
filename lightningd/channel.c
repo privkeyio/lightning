@@ -6,6 +6,7 @@
 #include <common/fee_states.h>
 #include <common/json_command.h>
 #include <common/randbytes.h>
+#include <common/timeout.h>
 #include <common/wire_error.h>
 #include <hsmd/hsmd_wiregen.h>
 #include <lightningd/channel.h>
@@ -101,8 +102,17 @@ void delete_channel(struct channel *channel STEALS,
 		/* Never open at all, not ours. */
 		if (completely_eliminate)
 			wallet_channel_delete(ld->wallet, channel);
-		else
+		else {
 			wallet_load_one_closed_channel(ld->wallet, ld->closed_channels, channel->dbid);
+			/* Nothing can spend the funding output any more, so
+			 * no revoked commitment can turn up: keep only the
+			 * last secret, which channel_reestablish still
+			 * needs. */
+			if (channel->their_secrets_in_db
+			    && channel->their_secrets_received > 1)
+				independent_secrets_prune(ld, channel->dbid,
+							  channel->their_secrets_received - 1);
+		}
 	}
 
 	/* Tell the hsm to forget the channel, needs to be after it's
@@ -274,7 +284,309 @@ struct channel_type *desired_channel_type(const tal_t *ctx,
 		type = channel_type_static_remotekey(ctx);
 	if (feature_offered(our_features->bits[INIT_FEATURE], OPT_UNIFIED_SIGS))
 		set_feature_bit(&type->features, OPT_UNIFIED_SIGS);
+	/* Unlike the unified signer, this one is only for peers which have
+	 * it too: everyone else gets the usual shachain channel. */
+	if (feature_negotiated(our_features, their_features,
+			       OPT_INDEPENDENT_SECRETS))
+		channel_type_set_independent_secrets(type);
 	return type;
+}
+
+/* We add it to a type the caller named whenever both of us have it, but
+ * BOLT 2 says the opener SHOULD NOT set a type containing a feature which
+ * was not negotiated. */
+const char *independent_secrets_unnegotiated(const struct lightningd *ld,
+					     const struct peer *peer,
+					     const struct channel_type *ctype)
+{
+	if (ld->dev_any_channel_type
+	    || !channel_type_has(ctype, OPT_INDEPENDENT_SECRETS)
+	    || feature_negotiated(ld->our_features, peer->their_features,
+				  OPT_INDEPENDENT_SECRETS))
+		return NULL;
+	return "channel_type has option_independent_secrets, which the peer"
+		" doesn't offer";
+}
+
+/* The fork's BOLT 3 (lightning-blake2b/bolts#17) says that a node whose
+ * per-commitment secrets don't come from the seed MUST include
+ * option_independent_secrets in the channel_type it proposes, and MUST NOT
+ * accept a channel whose channel_type doesn't include it. */
+const char *dev_independent_secrets_refused(const struct lightningd *ld,
+					    const struct channel_type *ctype)
+{
+	if (!ld->dev_hsmd_independent_secrets_sender
+	    || ld->dev_independent_secrets_any_channel
+	    || feature_offered(ctype->features, OPT_INDEPENDENT_SECRETS))
+		return NULL;
+	return "With --dev-independent-secrets-sender our per-commitment"
+		" secrets don't come from a shachain, so a channel needs"
+		" option_independent_secrets";
+}
+
+/* Does @c count against max_independent_secrets_channels: a channel with
+ * option_independent_secrets which the peer opened, from when we accept its
+ * offer until its secrets are gone? */
+static bool independent_secrets_counted(const struct channel *c)
+{
+	if (c->opener != REMOTE)
+		return false;
+	/* Still being opened: from when we accepted the offer. */
+	if (c->dbid == 0)
+		return c->independent_secrets_offer;
+	if (!c->type || !channel_has(c, OPT_INDEPENDENT_SECRETS))
+		return false;
+	/* A closed channel keeps the secrets it stored until it is
+	 * irrevocably resolved (wallet_channel_close), and then leaves
+	 * peer->channels.  One which stored none costs nothing. */
+	return !channel_state_closed(c->state) || c->their_secrets_in_db;
+}
+
+/* How many channels from @peer count, but not @opening (the one being
+ * checked, whether in peer->channels or the uncommitted v1 open). */
+static u32 independent_secrets_peer_count(const struct peer *peer,
+					  const struct channel *opening)
+{
+	const struct channel *c;
+	u32 num = 0;
+
+	list_for_each(&peer->channels, c, list) {
+		if (c != opening && independent_secrets_counted(c))
+			num++;
+	}
+	/* A v1 open in flight, from when we accepted its offer. */
+	if (peer->uncommitted_channel
+	    && peer->uncommitted_channel->independent_secrets)
+		num++;
+	return num;
+}
+
+/* Does @c count against max_independent_secrets_channels_total?  Only once
+ * it has cost its opener something: its funding is confirmed (it has a
+ * short_channel_id), or it stores secrets.  Otherwise throwaway node ids
+ * could hold every place with opens they never fund. */
+static bool independent_secrets_total_counted(const struct channel *c)
+{
+	return c->dbid != 0
+		&& independent_secrets_counted(c)
+		&& (c->their_secrets_in_db || c->scid);
+}
+
+/* lightning-blake2b/bolts#17, BOLT 3:
+ *  - if both peers set `option_independent_secrets`:
+ *...
+ *    - MAY refuse such a channel by its own policy, for example from a peer
+ *      that already has many such channels with it.
+ *
+ * Each such channel can make us store up to about 1.2 times
+ * max_independent_secrets secrets, so this bounds what one peer costs, and
+ * max_independent_secrets_channels_total what all of them do: node ids cost
+ * nothing.  The total counts only channels which have cost their opener
+ * something, so opens in flight at the same time are each accepted, and
+ * together can take it past the limit. */
+const char *independent_secrets_peer_refused(const struct lightningd *ld,
+					     const struct peer *peer,
+					     const struct channel *opening,
+					     const struct channel_type *ctype)
+{
+	if (!channel_type_has(ctype, OPT_INDEPENDENT_SECRETS))
+		return NULL;
+
+	if (ld->max_independent_secrets_channels != 0
+	    && independent_secrets_peer_count(peer, opening)
+	       >= ld->max_independent_secrets_channels)
+		return tal_fmt(tmpctx, "Too many channels with"
+			       " option_independent_secrets which you opened,"
+			       " counting those still opening and those whose"
+			       " secrets we still store: we accept at most %u",
+			       ld->max_independent_secrets_channels);
+
+	if (ld->max_independent_secrets_channels_total != 0) {
+		const struct peer *p;
+		const struct channel *c;
+		struct peer_node_id_map_iter it;
+		u32 num = 0;
+
+		for (p = peer_node_id_map_first(ld->peers, &it);
+		     p;
+		     p = peer_node_id_map_next(ld->peers, &it)) {
+			list_for_each(&p->channels, c, list) {
+				if (independent_secrets_total_counted(c))
+					num++;
+			}
+		}
+		if (num >= ld->max_independent_secrets_channels_total)
+			return tal_fmt(tmpctx, "Too many channels with"
+				       " option_independent_secrets opened to"
+				       " us, counting those whose funding is"
+				       " confirmed and those whose secrets we"
+				       " store: we accept at most %u",
+				       ld->max_independent_secrets_channels_total);
+	}
+	return NULL;
+}
+
+u64 channel_their_revocations(const struct channel *channel)
+{
+	if (channel->their_secrets_in_db)
+		return channel->their_secrets_received;
+	return revocations_received(&channel->their_shachain.chain);
+}
+
+u64 channel_their_stored_secrets(const struct channel *channel)
+{
+	if (!channel->their_secrets_in_db)
+		return 0;
+	/* The shachain stopped taking them at the first which didn't fit,
+	 * and the db has every one from there on, without gaps. */
+	return channel->their_secrets_received
+		- revocations_received(&channel->their_shachain.chain);
+}
+
+bool channel_their_last_secret(const struct channel *channel,
+			       struct secret *secret)
+{
+	u64 num = channel_their_revocations(channel);
+
+	/* BOLT #2:
+	 *     - if `next_revocation_number` equals 0:
+	 *       - MUST set `your_last_per_commitment_secret` to all zeroes
+	 *     - otherwise:
+	 *       - MUST set `your_last_per_commitment_secret` to the last
+	 *         `per_commitment_secret` it received
+	 */
+	if (num == 0) {
+		memset(secret, 0, sizeof(*secret));
+		return true;
+	}
+	if (channel->their_secrets_in_db) {
+		*secret = channel->their_last_secret;
+		return true;
+	}
+	return shachain_get_secret(&channel->their_shachain.chain, num - 1,
+				   secret);
+}
+
+bool channel_add_their_secret(struct channel *channel, u64 revokenum,
+			      const struct secret *secret)
+{
+	struct wallet *w = channel->peer->ld->wallet;
+
+	/* The shachain takes it if it is consistent with the secrets before
+	 * it, as it always is from a peer which uses one. */
+	if (!channel->their_secrets_in_db
+	    && wallet_shachain_add_hash(w, &channel->their_shachain,
+					shachain_index(revokenum), secret))
+		return true;
+
+	if (!channel_has(channel, OPT_INDEPENDENT_SECRETS))
+		return false;
+
+	/* lightning-blake2b/bolts#17, BOLT 3:
+	 *   - MAY store per-commitment secrets in the compact representation of
+	 *     [Efficient Per-commitment Secret Storage](#efficient-per-commitment-secret-storage),
+	 *     for as long as each one it receives can be inserted into it:
+	 *     - otherwise, MUST store that secret, and every later one,
+	 *       individually, together with the number of the commitment
+	 *       transaction it revokes.
+	 */
+	if (!channel->their_secrets_in_db)
+		log_info(channel->log,
+			 "Per-commitment secret %"PRIu64" doesn't fit"
+			 " a shachain: storing it, and every later one,"
+			 " individually", revokenum);
+	/* The same db transaction as the rest of the revocation. */
+	wallet_revocation_secret_add(w, channel->dbid, revokenum, secret);
+	channel->their_secrets_in_db = true;
+	channel->their_secrets_received = revokenum + 1;
+	channel->their_last_secret = *secret;
+	return true;
+}
+
+bool channel_their_secret_in_db(const struct channel *channel, u64 commitnum)
+{
+	/* The shachain holds them up to the first which didn't fit, and the
+	 * db every one from there on, without gaps. */
+	return channel->their_secrets_in_db
+		&& commitnum >= revocations_received(&channel->their_shachain.chain)
+		&& commitnum < channel->their_secrets_received;
+}
+
+bool channel_their_secret(const struct channel *channel, u64 commitnum,
+			  struct secret *secret)
+{
+	if (commitnum < revocations_received(&channel->their_shachain.chain))
+		return shachain_get_secret(&channel->their_shachain.chain,
+					   commitnum, secret);
+	if (!channel_their_secret_in_db(channel, commitnum))
+		return false;
+	return wallet_revocation_secret_get(channel->peer->ld->wallet,
+					    channel->dbid, commitnum, secret);
+}
+
+/* A closed channel whose stored secrets we are deleting, but the last. */
+struct independent_secrets_prune {
+	u64 dbid;
+	u64 keep;
+};
+
+/* A channel can store over a million secrets, and deleting them all in one
+ * statement could hold up lightningd and the db for a while, so we delete a
+ * batch at a time, each in its own transaction. */
+static void independent_secrets_prune_batch(struct lightningd *ld)
+{
+	struct independent_secrets_prune p = ld->independent_secrets_prunes[0];
+	u64 deleted;
+
+	ld->independent_secrets_prune_timer = NULL;
+	if (!wallet_revocation_secrets_prune(ld->wallet, p.dbid, p.keep,
+					     ld->dev_independent_secrets_prune_batch,
+					     &deleted))
+		tal_arr_remove(&ld->independent_secrets_prunes, 0);
+	if (deleted)
+		log_debug(ld->log, "Pruned %"PRIu64" stored per-commitment"
+			  " secrets of closed channel %"PRIu64,
+			  deleted, p.dbid);
+
+	if (tal_count(ld->independent_secrets_prunes) != 0)
+		ld->independent_secrets_prune_timer
+			= new_reltimer(ld->timers, ld, time_from_msec(10),
+				       independent_secrets_prune_batch, ld);
+}
+
+void independent_secrets_prune(struct lightningd *ld, u64 dbid, u64 keep)
+{
+	struct independent_secrets_prune p = { .dbid = dbid, .keep = keep };
+
+	if (!ld->independent_secrets_prunes)
+		ld->independent_secrets_prunes
+			= tal_arr(ld, struct independent_secrets_prune, 0);
+	tal_arr_expand(&ld->independent_secrets_prunes, p);
+	if (!ld->independent_secrets_prune_timer)
+		ld->independent_secrets_prune_timer
+			= new_reltimer(ld->timers, ld, time_from_sec(0),
+				       independent_secrets_prune_batch, ld);
+}
+
+void independent_secrets_prune_closed(struct lightningd *ld)
+{
+	struct closed_channel_map_iter it;
+	struct closed_channel *cc;
+	u64 deleted;
+
+	for (cc = closed_channel_map_first(ld->closed_channels, &it);
+	     cc;
+	     cc = closed_channel_map_next(ld->closed_channels, &it)) {
+		if (!cc->their_secrets_in_db || cc->their_secrets_received < 2)
+			continue;
+		/* Only if a restart interrupted its pruning (a max of 0
+		 * deletes none, just tells us). */
+		if (wallet_revocation_secrets_prune(ld->wallet, cc->dbid,
+						    cc->their_secrets_received - 1,
+						    0, &deleted))
+			independent_secrets_prune(ld, cc->dbid,
+						  cc->their_secrets_received - 1);
+	}
 }
 
 static void chanmap_remove(struct lightningd *ld,
@@ -444,6 +756,18 @@ struct channel *new_unsaved_channel(struct peer *peer,
 	/* No shachain yet */
 	channel->their_shachain.id = 0;
 	shachain_init(&channel->their_shachain.chain);
+	channel->their_secrets_in_db = false;
+	channel->their_secrets_received = 0;
+	channel->independent_secrets_offer = false;
+	channel->independent_secrets_warned = false;
+	channel->independent_secrets_lease_logged = false;
+	channel->independent_secrets_splice_logged = false;
+	channel->independent_secrets_close_tried = false;
+	channel->independent_secrets_close_at = 0;
+	channel->independent_secrets_close_started = 0;
+	channel->independent_secrets_close_timer = NULL;
+	memset(&channel->their_last_secret, 0,
+	       sizeof(channel->their_last_secret));
 
 	msg = towire_hsmd_new_channel(NULL, &peer->id, channel->unsaved_dbid);
 	msg = hsm_sync_req(tmpctx, ld, take(msg));
@@ -606,6 +930,20 @@ struct channel *new_channel(struct peer *peer, u64 dbid,
 		channel->their_shachain.id = 0;
 		shachain_init(&channel->their_shachain.chain);
 	}
+	/* The wallet fills these in if the peer's secrets outgrew the
+	 * shachain (option_independent_secrets). */
+	channel->their_secrets_in_db = false;
+	channel->their_secrets_received = 0;
+	channel->independent_secrets_offer = false;
+	channel->independent_secrets_warned = false;
+	channel->independent_secrets_lease_logged = false;
+	channel->independent_secrets_splice_logged = false;
+	channel->independent_secrets_close_tried = false;
+	channel->independent_secrets_close_at = 0;
+	channel->independent_secrets_close_started = 0;
+	channel->independent_secrets_close_timer = NULL;
+	memset(&channel->their_last_secret, 0,
+	       sizeof(channel->their_last_secret));
 	channel->state = state;
 	channel->opener = opener;
 	channel->owner = NULL;

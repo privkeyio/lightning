@@ -163,6 +163,35 @@ struct channel {
 	/* Their shachain. */
 	struct wallet_shachain their_shachain;
 
+	/* With option_independent_secrets the peer's per-commitment secrets
+	 * still go in their_shachain for as long as they fit it, as they
+	 * always do from a peer which uses one.  From the first one which
+	 * doesn't, they all go in the db (wallet_revocation_secret_add): then
+	 * their_secrets_in_db is set, their_secrets_received counts every
+	 * secret we hold, and their_last_secret is the latest. */
+	bool their_secrets_in_db;
+	u64 their_secrets_received;
+	struct secret their_last_secret;
+	/* Not yet saved, the peer is opening it, and we accepted its offer of
+	 * option_independent_secrets: it counts against
+	 * max_independent_secrets_channels while in flight. */
+	bool independent_secrets_offer;
+	/* What we have done about max_independent_secrets (not saved). */
+	bool independent_secrets_warned, independent_secrets_lease_logged;
+	bool independent_secrets_splice_logged;
+	bool independent_secrets_close_tried;
+	/* How many we stored when we started a mutual close at the cap (0
+	 * if we haven't): the backstop counts from there.  Saved in the db,
+	 * so a restart doesn't reset it. */
+	u64 independent_secrets_close_at;
+	/* When we started that mutual close, in seconds since the epoch (0 if
+	 * we haven't).  Saved in the db, so a restart re-arms its timeout, and
+	 * no other close's. */
+	u64 independent_secrets_close_started;
+	/* Fails the channel if the mutual close we started at the cap
+	 * doesn't finish in time. */
+	struct oneshot *independent_secrets_close_timer;
+
  	/* What's happening. */
  	enum channel_state state;
 
@@ -987,6 +1016,48 @@ static inline bool channel_has(const struct channel *channel, int f)
 	return channel_type_has(channel->type, f);
 }
 
+/* How many per-commitment secrets the peer has revealed to us: the number of
+ * their commitments which are revoked.  The first revocations_received() of
+ * them are in their_shachain, and on an option_independent_secrets channel
+ * any after that are in the db. */
+u64 channel_their_revocations(const struct channel *channel);
+
+/* How many of the peer's per-commitment secrets we store individually, in
+ * the db, on an option_independent_secrets channel: those from the first
+ * which didn't fit their_shachain.  0 while they all do. */
+u64 channel_their_stored_secrets(const struct channel *channel);
+
+/* The last per-commitment secret the peer revealed, for
+ * `your_last_per_commitment_secret`: all zeroes if they have revealed none.
+ * False if it should exist but we can't produce it. */
+bool channel_their_last_secret(const struct channel *channel,
+			       struct secret *secret);
+
+/* Keeps the peer's per-commitment secret for commitment @revokenum, the next
+ * one it owes us: in their_shachain while each one fits it, and on an
+ * option_independent_secrets channel, from the first which doesn't, in the
+ * db, as is every one after it.  False if it doesn't fit their_shachain on a
+ * channel without option_independent_secrets: then nothing is kept. */
+bool channel_add_their_secret(struct channel *channel, u64 revokenum,
+			      const struct secret *secret);
+
+/* Whether the peer's per-commitment secret for commitment @commitnum is one
+ * we store in the db: revoked, and from the first which didn't fit
+ * their_shachain.  onchaind can't derive those from the shachain. */
+bool channel_their_secret_in_db(const struct channel *channel, u64 commitnum);
+
+/* The peer's per-commitment secret for commitment @commitnum, from
+ * their_shachain or the db.  False if the peer hasn't revoked it. */
+bool channel_their_secret(const struct channel *channel, u64 commitnum,
+			  struct secret *secret);
+
+/* Deletes closed channel @dbid's stored per-commitment secrets but the last,
+ * @keep, a batch at a time. */
+void independent_secrets_prune(struct lightningd *ld, u64 dbid, u64 keep);
+
+/* At startup: finishes pruning any closed channel a restart interrupted. */
+void independent_secrets_prune_closed(struct lightningd *ld);
+
 /**
  * Either returns the short_channel_id if it is known or the local alias.
  *
@@ -1019,5 +1090,27 @@ struct amount_msat htlc_max_possible_send(const struct channel *channel);
 struct channel_type *desired_channel_type(const tal_t *ctx,
 					  const struct feature_set *our_features,
 					  const u8 *their_features);
+
+/* Why we won't ask peer for a channel of this type, or NULL if we will: it
+ * has option_independent_secrets, which peer doesn't offer. */
+const char *independent_secrets_unnegotiated(const struct lightningd *ld,
+					     const struct peer *peer,
+					     const struct channel_type *ctype);
+
+/* Why --dev-independent-secrets-sender won't open or accept a channel of this
+ * type, or NULL if it will. */
+const char *dev_independent_secrets_refused(const struct lightningd *ld,
+					    const struct channel_type *ctype);
+
+/* Why we won't accept a channel of this type which @peer opens, or NULL if we
+ * will: it has option_independent_secrets, and the peer has opened
+ * max_independent_secrets_channels such channels to us, or all peers together
+ * max_independent_secrets_channels_total, counting opens in flight and closed
+ * channels whose secrets we still store.  @opening is the channel being
+ * opened, if it is already in peer->channels. */
+const char *independent_secrets_peer_refused(const struct lightningd *ld,
+					     const struct peer *peer,
+					     const struct channel *opening,
+					     const struct channel_type *ctype);
 
 #endif /* LIGHTNING_LIGHTNINGD_CHANNEL_H */

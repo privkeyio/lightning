@@ -28,6 +28,33 @@ u64 commit_number_obscurer(const struct pubkey *opener_payment_basepoint,
 	return be64_to_cpu(obscurer);
 }
 
+u64 unmask_commit_number(u32 locktime, u32 sequence,
+			 enum side opener,
+			 const struct pubkey *local_payment_basepoint,
+			 const struct pubkey *remote_payment_basepoint)
+{
+	u64 obscurer;
+	const struct pubkey *keys[NUM_SIDES];
+	keys[LOCAL] = local_payment_basepoint;
+	keys[REMOTE] = remote_payment_basepoint;
+
+	/* BOLT #3:
+	 *
+	 * The 48-bit commitment number is obscured by `XOR` with the lower 48 bits of...
+	 */
+	obscurer = commit_number_obscurer(keys[opener], keys[!opener]);
+
+	/* BOLT #3:
+	 *
+	 * * locktime: upper 8 bits are 0x20, lower 24 bits are the lower 24 bits of the obscured commitment number
+	 *...
+	 * * `txin[0]` sequence: upper 8 bits are 0x80, lower 24 bits are upper 24 bits of the obscured commitment number
+	 */
+	return ((locktime & 0x00FFFFFF)
+		| (sequence & (u64)0x00FFFFFF) << 24)
+		^ obscurer;
+}
+
 bool try_subtract_fee(enum side opener, enum side side,
 		      struct amount_sat base_fee,
 		      struct amount_msat *self,

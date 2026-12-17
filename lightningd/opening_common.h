@@ -49,6 +49,10 @@ struct uncommitted_channel {
 	 */
 	bool got_offer;
 
+	/* We accepted the peer's offer of option_independent_secrets: it
+	 * counts against max_independent_secrets_channels while in flight. */
+	bool independent_secrets;
+
 	/* These are *not* filled in by new_uncommitted_channel: */
 
 	/* Minimum funding depth (if opener == REMOTE). */
