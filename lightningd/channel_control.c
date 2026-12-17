@@ -2438,7 +2438,8 @@ struct command_result *cancel_channel_before_broadcast(struct command *cmd,
 
 static struct command_result *channel_for_splice(struct command *cmd,
 						 struct channel_id *cid,
-						 struct channel **channel)
+						 struct channel **channel,
+						 bool shutting_down_ok)
 {
 	*channel = channel_by_cid(cmd->ld, cid);
 	if (!*channel)
@@ -2464,11 +2465,14 @@ static struct command_result *channel_for_splice(struct command *cmd,
 				    (*channel)->owner->name);
 
 	if ((*channel)->state != CHANNELD_NORMAL
-		&& (*channel)->state != CHANNELD_AWAITING_SPLICE)
+		&& (*channel)->state != CHANNELD_AWAITING_SPLICE
+		&& !(shutting_down_ok
+		     && (*channel)->state == CHANNELD_SHUTTING_DOWN))
 		return command_fail(cmd,
 				    SPLICE_INVALID_CHANNEL_STATE,
-				    "Channel needs to be in normal or awaiting"
-				    " splice state but is in state %s",
+				    "Channel needs to be in normal%s or"
+				    " awaiting splice state but is in state %s",
+				    shutting_down_ok ? ", shutting down" : "",
 				    channel_state_name(*channel));
 
 	return NULL;
@@ -2488,7 +2492,25 @@ static struct command_result *param_channel_for_splice(struct command *cmd,
 	if (result != NULL)
 		return result;
 
-	return channel_for_splice(cmd, cid, channel);
+	return channel_for_splice(cmd, cid, channel, false);
+}
+
+/* A close waits for a splice whose commitments are exchanged, so it must
+ * still be possible to sign it. */
+static struct command_result *param_channel_for_splice_signed(struct command *cmd,
+							      const char *name,
+							      const char *buffer,
+							      const jsmntok_t *tok,
+							      struct channel **channel)
+{
+	struct command_result *result;
+	struct channel_id *cid;
+
+	result = param_channel_id(cmd, name, buffer, tok, &cid);
+	if (result != NULL)
+		return result;
+
+	return channel_for_splice(cmd, cid, channel, true);
 }
 
 static void destroy_splice_command(struct splice_command *cc)
@@ -2798,7 +2820,8 @@ static struct command_result *json_splice_signed(struct command *cmd,
 
 	if (!param_check(cmd, buffer, params,
 			 p_req("psbt", param_psbt, &psbt),
-			 p_opt("channel_id", param_channel_for_splice, &channel),
+			 p_opt("channel_id", param_channel_for_splice_signed,
+			       &channel),
 			 p_opt_def("sign_first", param_bool, &sign_first, false),
 			 NULL))
 		return command_param_failed();
@@ -2826,7 +2849,8 @@ static struct command_result *json_splice_signed(struct command *cmd,
 	 * beginning in earnest. */
 	channels = tal_arr(tmpctx, struct channel*, tal_count(channel_ids));
 	for (size_t i = 0; i < tal_count(channels); i++) {
-		result = channel_for_splice(cmd, &channel_ids[i], &channels[i]);
+		result = channel_for_splice(cmd, &channel_ids[i], &channels[i],
+					    true);
 		if (result)
 			return result;
 	}

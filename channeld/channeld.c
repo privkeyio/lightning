@@ -343,6 +343,13 @@ static bool maybe_send_stfu(struct peer *peer)
 
 		peer->stfu_wait_single_msg = true;
 		status_unusual("STFU complete: setting stfu_wait_single_msg = true");
+		/* We wanted this for our own splice, but a close came in
+		 * meanwhile.  Disconnect rather than tx_abort, whose ack we'd
+		 * block waiting for: reestablish sends the shutdown. */
+		if (peer->on_stfu_success
+		    && (peer->send_shutdown || peer->shutdown_sent[LOCAL]))
+			peer_failed_warn(peer->pps, &peer->channel_id,
+					 "Channel is closing");
 		if (peer->on_stfu_success) {
 			peer->on_stfu_success(peer);
 			peer->on_stfu_success = NULL;
@@ -7336,6 +7343,27 @@ static void handle_fail(struct peer *peer, const u8 *inmsg)
 	abort();
 }
 
+/* Quiescent for a splice whose commitments we haven't exchanged: end it, or
+ * the shutdown waits until the peer gives up on us.  We disconnect rather
+ * than tx_abort, whose ack we'd block waiting for, and reestablish sends the
+ * shutdown.  Once the commitments are exchanged the peer may already have
+ * sent tx_signatures, so the shutdown waits for that splice to lock. */
+static void maybe_end_stfu_for_shutdown(struct peer *peer)
+{
+	struct inflight *inflight = last_inflight(peer);
+
+	if (!is_stfu_active(peer))
+		return;
+	if (peer->splicing && peer->splicing->added_inflight)
+		return;
+	/* Resuming a splice after a reconnect: its commitments are exchanged */
+	if (!peer->splicing && inflight
+	    && !(inflight->i_sent_sigs && inflight->remote_tx_sigs))
+		return;
+
+	peer_failed_warn(peer->pps, &peer->channel_id, "Channel is closing");
+}
+
 static void handle_shutdown_cmd(struct peer *peer, const u8 *inmsg)
 {
 	u32 *final_index;
@@ -7360,6 +7388,8 @@ static void handle_shutdown_cmd(struct peer *peer, const u8 *inmsg)
 
 	/* We can't send this until commit (if any) is done, so start timer. */
 	peer->send_shutdown = true;
+
+	maybe_end_stfu_for_shutdown(peer);
 	start_commit_timer(peer);
 }
 
