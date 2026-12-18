@@ -92,6 +92,12 @@
       }
     }
   },
+  "errors": [
+    "The following error codes may occur:",
+    "",
+    "- -1: Catchall nonspecific error, before the splice is signed.",
+    "- Any error of lightning-splice\\_signed(7), with its code and *data*: in particular 364, when the splice failed after our signatures were saved, or broadcasting it failed, so it may still confirm. Its *data* has the splice's *txid* and, if broadcasting it failed, the signed *tx* and its *psbt*, to broadcast by hand."
+  ],
   "usage": [
     "The primary method is to make a `script` containing one or more splice actions",
     "that will be merged into a single transaction. If possible the entire operation",
