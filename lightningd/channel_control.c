@@ -846,6 +846,83 @@ static void send_splice_tx(struct channel *channel,
 			   send_splice_tx_done, info);
 }
 
+/* A splice over several channels is one tx.  Once it's fully signed here,
+ * give the other channels' inflights for it its witnesses: one whose
+ * splice_signed never reached channeld (its peer dropped first) lacks our
+ * wallet's signatures, and at a reconnect channeld resumes a splice only if
+ * none of ours is missing.  Otherwise it aborts it, which the peer refuses
+ * once it has sent its tx_signatures, and the channel closes.  Each keeps
+ * its own funding input as it is: its channeld signs that.
+ *
+ * The tx is about to be broadcast, so such a channel awaits the splice too,
+ * as its splice_signed would have made it: watch it now.  Its channeld may
+ * only resume the splice after the tx is mined, and a watch started then
+ * wouldn't see it, nor would one in CHANNELD_NORMAL be kept. */
+static void splice_share_witnesses(struct lightningd *ld,
+				   const struct channel *channel,
+				   const struct bitcoin_tx *tx,
+				   const struct bitcoin_txid *txid)
+{
+	struct peer *peer;
+	struct peer_node_id_map_iter it;
+
+	for (peer = peer_node_id_map_first(ld->peers, &it);
+	     peer;
+	     peer = peer_node_id_map_next(ld->peers, &it)) {
+		struct channel *other;
+
+		list_for_each(&peer->channels, other, list) {
+			struct channel_inflight *inflight;
+			struct wally_psbt *psbt;
+			bool changed = false;
+
+			if (other == channel)
+				continue;
+			inflight = channel_inflight_find(other, txid);
+			if (!inflight || !inflight->funding_psbt)
+				continue;
+			psbt = inflight->funding_psbt;
+			if (psbt->num_inputs != tx->wtx->num_inputs)
+				continue;
+
+			tal_wally_start();
+			for (size_t i = 0; i < psbt->num_inputs; i++) {
+				const struct wally_tx_input *in = &tx->wtx->inputs[i];
+				struct bitcoin_outpoint outpoint;
+
+				wally_tx_input_get_txid(in, &outpoint.txid);
+				outpoint.n = in->index;
+				if (bitcoin_outpoint_eq(&outpoint, &other->funding)
+				    || !in->witness || !in->witness->num_items
+				    || psbt->inputs[i].final_witness)
+					continue;
+				if (wally_psbt_input_set_final_witness(&psbt->inputs[i],
+								       in->witness)
+				    == WALLY_OK)
+					changed = true;
+			}
+			tal_wally_end(psbt);
+
+			if (changed) {
+				log_debug(other->log, "Splice %s signed by"
+					  " channel %s: taking its witnesses",
+					  fmt_bitcoin_txid(tmpctx, txid),
+					  fmt_channel_id(tmpctx, &channel->cid));
+				wallet_inflight_save(ld->wallet, inflight);
+			}
+			if (other->state == CHANNELD_NORMAL)
+				channel_set_state(other, CHANNELD_NORMAL,
+						  CHANNELD_AWAITING_SPLICE,
+						  REASON_USER,
+						  "Splice signed on another"
+						  " channel");
+			if (other->state == CHANNELD_AWAITING_SPLICE
+			    || other->state == CHANNELD_SHUTTING_DOWN)
+				watch_splice_inflight(ld, inflight);
+		}
+	}
+}
+
 /* After channeld have all the signatures it sends the result to us here */
 static void handle_splice_confirmed_signed(struct lightningd *ld,
 					   struct channel *channel,
@@ -877,6 +954,7 @@ static void handle_splice_confirmed_signed(struct lightningd *ld,
 
 	inflight->remote_tx_sigs = true;
 	wallet_inflight_save(ld->wallet, inflight);
+	splice_share_witnesses(ld, channel, tx, &txid);
 
 	if (channel->state != CHANNELD_AWAITING_SPLICE
 	    && channel->state != CHANNELD_SHUTTING_DOWN) {
