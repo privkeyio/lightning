@@ -714,6 +714,40 @@ static void handle_peer_announcement_signatures(struct peer *peer, const u8 *msg
 							      &remote_bitcoin_sig)));
 }
 
+/* A message from lightningd while a splice waits for the peer.  A splice
+ * command (or the stfu that splicein and spliceout start with) can't run
+ * until that wait ends, which it may never do (a peer that never sends its
+ * tx_signatures, say), so refuse it now, rather than leave it waiting: once
+ * splice_signed has failed at --splice-sigs-wait, another can come.
+ * Anything else waits until we're done, as in master_wait_sync_reply(). */
+static void splice_master_in(struct peer *peer)
+{
+	u8 *msg = wire_sync_read(NULL, MASTER_FD);
+
+	if (!msg)
+		status_failed(STATUS_FAIL_MASTER_IO,
+			      "Can't read command: %s", strerror(errno));
+
+	switch ((enum channeld_wire)fromwire_peektype(msg)) {
+	case WIRE_CHANNELD_STFU:
+	case WIRE_CHANNELD_SPLICE_INIT:
+	case WIRE_CHANNELD_SPLICE_UPDATE:
+	case WIRE_CHANNELD_SPLICE_SIGNED:
+		status_debug("Refusing %s while waiting for the peer",
+			     channeld_wire_name(fromwire_peektype(msg)));
+		tal_free(msg);
+		wire_sync_write(MASTER_FD,
+				take(towire_channeld_splice_state_error(NULL,
+					"Can't take a splice command while a"
+					" splice waits for the peer (for its"
+					" tx_signatures, say)")));
+		return;
+	default:
+		break;
+	}
+	msg_enqueue(peer->from_master, take(msg));
+}
+
 /* announcement_signatures can come at any time once the funding is deep
  * enough (lightningd sends ours through connectd, whatever channeld is
  * doing), and quiescence allows them.  During a splice, pass them on as
@@ -721,7 +755,24 @@ static void handle_peer_announcement_signatures(struct peer *peer, const u8 *msg
 static u8 *splice_peer_read(const tal_t *ctx, struct peer *peer)
 {
 	for (;;) {
-		u8 *msg = peer_read(ctx, peer->pps);
+		fd_set rfds;
+		u8 *msg;
+
+		FD_ZERO(&rfds);
+		FD_SET(MASTER_FD, &rfds);
+		FD_SET(peer->pps->peer_fd, &rfds);
+		if (select(peer->pps->peer_fd + 1, &rfds, NULL, NULL, NULL) < 0) {
+			if (errno == EINTR)
+				continue;
+			status_failed(STATUS_FAIL_INTERNAL_ERROR,
+				      "select failed: %s", strerror(errno));
+		}
+		if (!FD_ISSET(peer->pps->peer_fd, &rfds)) {
+			splice_master_in(peer);
+			continue;
+		}
+
+		msg = peer_read(ctx, peer->pps);
 		if (fromwire_peektype(msg) != WIRE_ANNOUNCEMENT_SIGNATURES)
 			return msg;
 		handle_peer_announcement_signatures(peer, msg);

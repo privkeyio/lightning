@@ -66,6 +66,7 @@
   "errors": [
     "These error codes, among others, may occur:",
     "",
+    "- 358: channeld can't start the splice now: another is still going, or one waits for the peer (for its tx_signatures, say).",
     "- 362: The peer aborted the splice, so it can't confirm.",
     "- 363: The splice failed (the peer disconnected, say), so it can't confirm."
   ],

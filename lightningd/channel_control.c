@@ -3077,11 +3077,11 @@ static struct command_result *single_splice_signed(struct command *cmd,
 	/* An earlier splice_signed may have had channeld save our signatures
 	 * for this splice, and failed with 364: while the peer's hadn't come,
 	 * or as the broadcast failed.  channeld won't take ours again, so this
-	 * one would only wait, or fail as if the splice couldn't confirm.  Say
-	 * at once what the earlier one did, with the signed psbt if the peer's
-	 * signatures are in too.  (After the check above, since the txid needs
-	 * the tx.)  We only wait for the peer's when we sign first: when they
-	 * sign first, theirs come before splice_signed. */
+	 * one would only be refused, or fail as if the splice couldn't
+	 * confirm.  Say at once what the earlier one did, with the signed psbt
+	 * if the peer's signatures are in too.  (After the check above, since
+	 * the txid needs the tx.)  We only wait for the peer's when we sign
+	 * first: when they sign first, theirs come before splice_signed. */
 	psbt_txid(tmpctx, psbt, &txid, NULL);
 	cc->signed_txid = txid;
 	inflight = channel_inflight_find(channel, &txid);

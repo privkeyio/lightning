@@ -35151,6 +35151,7 @@
       "errors": [
         "These error codes, among others, may occur:",
         "",
+        "- 358: channeld can't start the splice now: another is still going, or one waits for the peer (for its tx_signatures, say).",
         "- 362: The peer aborted the splice, so it can't confirm.",
         "- 363: The splice failed (the peer disconnected, say), so it can't confirm."
       ],
@@ -35313,7 +35314,7 @@
         "- 354: The peer doesn't support splicing.",
         "- 355: Another splice command is still running on the channel.",
         "- 356: The PSBT is invalid.",
-        "- 358: channeld can't sign the splice now, or the PSBT is missing a signature.",
+        "- 358: channeld can't sign the splice now (another waits for the peer, say), or the PSBT is missing a signature.",
         "- 362: The peer aborted the splice before our signatures were saved, so this splice can't confirm. After an RBF, an earlier version that the peer holds our signatures for still can.",
         "- 363: The splice failed before our signatures were saved, and no reconnect finishes it without us, so it can't confirm. After an RBF, an earlier version that the peer holds our signatures for still can.",
         "- 364: The splice may still confirm, so look for its *txid* before splicing again. It failed after our signatures were saved, by this call or an earlier one for the same splice, so the peer may hold them; or broadcasting it failed; or it failed before, but the next reconnect finishes it without us, as it needs none of our wallet's signatures. The error's *data* has its *txid*; if broadcasting it failed, the signed *tx* and its *psbt*, to broadcast by hand; and, called again once both sides' signatures are saved, its *psbt*."
@@ -35482,6 +35483,7 @@
       "errors": [
         "These error codes, among others, may occur:",
         "",
+        "- 358: channeld can't continue the splice now: it waits for the peer (for its tx_signatures, say).",
         "- 362: The peer aborted the splice, so it can't confirm.",
         "- 363: The splice failed (the peer disconnected, say), so it can't confirm.",
         "- 364: The splice failed, but the next reconnect finishes it without us, as it needs none of our wallet's signatures (a splice-out, say), so it may still confirm. The error's *data* has its *txid*."
