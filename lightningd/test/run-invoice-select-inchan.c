@@ -105,9 +105,27 @@ struct htlc_out *channel_has_htlc_out(const struct channel *channel UNNEEDED)
 /* Generated stub for channel_has_pending_inflights */
 bool channel_has_pending_inflights(const struct channel *channel UNNEEDED)
 { fprintf(stderr, "channel_has_pending_inflights called!\n"); abort(); }
+/* Generated stub for channel_htlcmax_lower */
+void channel_htlcmax_lower(struct channel *channel UNNEEDED, struct amount_msat newmax UNNEEDED,
+			   struct amount_msat old_possible UNNEEDED)
+{ fprintf(stderr, "channel_htlcmax_lower called!\n"); abort(); }
+/* Generated stub for channel_htlcmax_raise */
+void channel_htlcmax_raise(struct channel *channel UNNEEDED,
+			   struct amount_msat old_possible UNNEEDED)
+{ fprintf(stderr, "channel_htlcmax_raise called!\n"); abort(); }
 /* Generated stub for channel_important_filter */
 bool channel_important_filter(const struct channel *channel UNNEEDED, void *unused UNNEEDED)
 { fprintf(stderr, "channel_important_filter called!\n"); abort(); }
+/* Generated stub for channel_inflight_cap_disconnect */
+void channel_inflight_cap_disconnect(struct channel *channel UNNEEDED)
+{ fprintf(stderr, "channel_inflight_cap_disconnect called!\n"); abort(); }
+/* Generated stub for channel_inflight_cap_for_sends */
+struct amount_msat channel_inflight_cap_for_sends(const struct channel *channel UNNEEDED)
+{ fprintf(stderr, "channel_inflight_cap_for_sends called!\n"); abort(); }
+/* Generated stub for channel_inflight_cap_locked */
+void channel_inflight_cap_locked(struct channel *channel UNNEEDED,
+				 const struct channel_inflight *inflight UNNEEDED)
+{ fprintf(stderr, "channel_inflight_cap_locked called!\n"); abort(); }
 /* Generated stub for channel_internal_error */
 void channel_internal_error(struct channel *channel UNNEEDED, const char *fmt UNNEEDED, ...)
 { fprintf(stderr, "channel_internal_error called!\n"); abort(); }

@@ -1325,6 +1325,12 @@ static void NON_NULL_ARGS(1, 2, 4, 5) json_add_channel(struct command *cmd,
 	json_add_amount_msat(
 	    response, "our_max_htlc_value_in_flight_msat",
 	    channel->our_config.max_htlc_value_in_flight);
+	/* Below their_config's while a splice raised it but the peer hasn't
+	 * set option_splice_inflight_cap for two exchanges in a row
+	 * (lightning-blake2b/bolts#20). */
+	json_add_amount_msat(
+	    response, "our_send_max_htlc_value_in_flight_msat",
+	    channel_inflight_cap_for_sends(channel));
 
 	/* The `channel_reserve_satoshis` is imposed on
 	 * the *other* side (see `channel_reserve_msat`
@@ -2414,8 +2420,10 @@ static void peer_disconnected(struct lightningd *ld,
 
 		/* Note: we don't force subds to stop.  They should exit soon,
 		 * but if we get a (re)connection we'll force them to stop */
-		list_for_each(&p->channels, channel, list)
+		list_for_each(&p->channels, channel, list) {
 			channel_gossip_channel_disconnect(channel);
+			channel_inflight_cap_disconnect(channel);
+		}
 	}
 
 	/* If you were trying to connect, it failed. */
@@ -2463,6 +2471,9 @@ void update_channel_from_inflight(struct lightningd *ld,
 				  const struct channel_inflight *inflight,
 				  bool is_splice)
 {
+	/* What the channel could send before this funding */
+	struct amount_msat old_possible = htlc_max_possible_send(channel);
+
 	channel->funding = inflight->funding->outpoint;
 	channel->funding_sats = inflight->funding->total_funds;
 
@@ -2534,6 +2545,11 @@ void update_channel_from_inflight(struct lightningd *ld,
 			= channel->channel_info.their_config.channel_reserve;
 	}
 
+	/* The peer's max_htlc_value_in_flight from it, at the next
+	 * channel_reestablish exchange (lightning-blake2b/bolts#20) */
+	if (is_splice)
+		channel_inflight_cap_locked(channel, inflight);
+
 	/* Update the reserve */
 	channel_update_reserve(channel,
 			       &channel->channel_info.their_config,
@@ -2548,7 +2564,16 @@ void update_channel_from_inflight(struct lightningd *ld,
 	 * peers refuse that channel_update. */
 	if (amount_msat_greater(channel->htlc_maximum_msat,
 				htlc_max_possible_send(channel)))
-		channel->htlc_maximum_msat = htlc_max_possible_send(channel);
+		channel_htlcmax_lower(channel, htlc_max_possible_send(channel),
+				      old_possible);
+	else if (is_splice) {
+		/* Raised once the new scid is in place (change_scid()): BOLT #7
+		 * bounds it by the capacity of the scid it's sent for, and a
+		 * channel_update for the old scid can still go out first. */
+		tal_free(channel->htlcmax_raise_from);
+		channel->htlcmax_raise_from
+			= tal_dup(channel, struct amount_msat, &old_possible);
+	}
 
 	wallet_channel_save(ld->wallet, channel);
 }
@@ -4021,6 +4046,16 @@ static void set_channel_config(struct command *cmd, struct channel *channel,
 			channel->htlc_maximum_msat = actual_max;
 		} else
 			channel->htlc_maximum_msat = *htlc_max;
+		/* Where the sending cap or a splice moves htlc_maximum_msat
+		 * (lightning-blake2b/bolts#20), it keeps to the value asked
+		 * for, as far as the channel can send it.  A value above
+		 * that is kept too: the channel then follows its capacity up
+		 * to it, never past it. */
+		tal_free(channel->htlcmax_user);
+		tal_free(channel->inflight_cap_htlcmax);
+		channel->inflight_cap_htlcmax = NULL;
+		channel->htlcmax_user
+			= tal_dup(channel, struct amount_msat, htlc_max);
 	}
 	if (ignore_fee_limits)
 		channel->ignore_fee_limits = *ignore_fee_limits;

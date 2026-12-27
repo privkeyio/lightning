@@ -152,6 +152,9 @@ static struct lightningd *new_lightningd(const tal_t *ctx)
 	ld->dev_splice_abort_at_tx_complete = false;
 	ld->dev_shutdown_during_splice = false;
 	ld->dev_splice_ack_contribution = 0;
+	ld->dev_max_htlc_value_in_flight = 0;
+	ld->dev_splice_inflight_cap_pct = 0;
+	ld->dev_splice_rbf_inflight_cap_pct = 0;
 	ld->dev_splice_rbf_any_feerate = false;
 	ld->dev_splice_warn_instead_of_sigs = false;
 	ld->dev_splice_abort_after_sigs = false;
@@ -949,6 +952,7 @@ static struct feature_set *default_features(const tal_t *ctx)
 		/* Removed later for elements */
 		OPTIONAL_FEATURE(OPT_ANCHORS_ZERO_FEE_HTLC_TX),
 		OPTIONAL_FEATURE(OPT_SPLICE),
+		OPTIONAL_FEATURE(OPT_SPLICE_INFLIGHT_CAP),
 	};
 
 	for (size_t i = 0; i < ARRAY_SIZE(features); i++) {
