@@ -5,6 +5,7 @@
 #include <common/tx_roles.h>
 #include <wally_psbt.h>
 
+struct bitcoin_outpoint;
 struct channel_id;
 struct wally_tx_input;
 struct wally_tx_output;
@@ -214,4 +215,18 @@ bool psbt_output_to_external(const struct wally_psbt_output *output);
  */
 bool psbt_contribs_changed(struct wally_psbt *orig,
 			   struct wally_psbt *new);
+
+/* psbt_missing_role_sigs - Does an input that @role added (by its
+ *                          serial_id), other than @funding, lack its
+ *                          signatures?  That is, in a splice, are the
+ *                          user's signatures for that side still to come?
+ *                          True also for an input without a serial_id.
+ *
+ * @psbt - the splice psbt
+ * @role - whose inputs
+ * @funding - the channel's funding outpoint, which channeld signs
+ */
+bool psbt_missing_role_sigs(const struct wally_psbt *psbt,
+			    enum tx_role role,
+			    const struct bitcoin_outpoint *funding);
 #endif /* LIGHTNING_COMMON_PSBT_OPEN_H */

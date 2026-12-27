@@ -2047,55 +2047,18 @@ static bool missing_user_signatures(const struct peer *peer,
 				   enum tx_role our_role,
 				   struct wally_psbt *psbt)
 {
-	u32 splice_funding_index;
+	bool missing;
+
 	if (!psbt) {
 		status_debug("missing_user_signatures called with NULL psbt");
 		return false;
 	}
 
-	splice_funding_index = find_channel_funding_input(psbt,
-							  &peer->channel->funding);
-	for (u32 i = 0; i < psbt->num_inputs; i++) {
-		struct wally_psbt_input *in = &psbt->inputs[i];
-		u64 in_serial;
-
-		if (!psbt_get_serial_id(&in->unknowns, &in_serial)) {
-			status_broken("missing_user_signatures PSBT input %"
-				      PRIu32" missing serial_id %s", i,
-				      fmt_wally_psbt(tmpctx, psbt));
-			return true;
-		}
-		status_debug("missing_user_signatures[%"PRIu32"], role: %"PRIu64
-			     ", our_role: %d, in->signatures: %zu"
-			     ", in->taproot_leaf_signatures.num_items: %zu"
-			     ", in->final_witness: %p"
-			     ", splice_funding_index: %"PRIu32
-			     ", wally_map_get_integer(0x13): %p",
-			     i, in_serial % 2, our_role,
-			     in->signatures.num_items,
-			     in->taproot_leaf_signatures.num_items,
-			     in->final_witness, splice_funding_index,
-			     wally_map_get_integer(&in->psbt_fields, 0x13));
-		if (in_serial % 2 == our_role && i != splice_funding_index) {
-			status_debug("missing_user_signatures passed role and"
-				     " not-funding-index check");
-			if (!in->signatures.num_items
-				&& !in->taproot_leaf_signatures.num_items
-				&& !in->final_witness
-				&& !wally_map_get_integer(&in->psbt_fields, 0x13)) {
-				status_debug("missing_user_signatures true");
-				return true;
-			}
-			status_debug("missing_user_signatures passed signature"
-				     " check");
-		}
-		else {
-			status_debug("missing_user_signatures skipping because"
-				     " not our role or is splice_funding");
-		}
-	}
-	status_debug("missing_user_signatures false");
-	return false;
+	missing = psbt_missing_role_sigs(psbt, our_role,
+					 &peer->channel->funding);
+	status_debug("missing_user_signatures %s",
+		     missing ? "true" : "false");
+	return missing;
 }
 
 /* `txid` is which tx to abort (aka remove inflight). NULL means just restart

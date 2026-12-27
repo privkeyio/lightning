@@ -9,6 +9,31 @@
 
 #define MAX_CHANNEL_IDS 4096
 
+bool psbt_missing_role_sigs(const struct wally_psbt *psbt,
+			    enum tx_role role,
+			    const struct bitcoin_outpoint *funding)
+{
+	for (size_t i = 0; i < psbt->num_inputs; i++) {
+		const struct wally_psbt_input *in = &psbt->inputs[i];
+		struct bitcoin_outpoint outpoint;
+		u64 serial_id;
+
+		if (!psbt_get_serial_id(&in->unknowns, &serial_id))
+			return true;
+		if (serial_id % 2 != role)
+			continue;
+		wally_psbt_input_get_outpoint(in, &outpoint);
+		if (bitcoin_outpoint_eq(&outpoint, funding))
+			continue;
+		if (!in->signatures.num_items
+		    && !in->taproot_leaf_signatures.num_items
+		    && !in->final_witness
+		    && !wally_map_get_integer(&in->psbt_fields, 0x13))
+			return true;
+	}
+	return false;
+}
+
 bool psbt_get_serial_id(const struct wally_map *map, u64 *serial_id)
 {
 	size_t value_len;
