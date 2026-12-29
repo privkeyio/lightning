@@ -1455,6 +1455,7 @@ def test_splice_confirms_after_mutual_close(node_factory, bitcoind):
     for n in (l1, l2):
         wait_for(lambda: only_one(n.rpc.listpeerchannels()['channels'])['state'] == 'CLOSINGD_COMPLETE')
     assert bitcoind.rpc.getrawmempool() == [splice_txid]
+    close_tx = l1.db_query("SELECT last_tx FROM channels")[0]['last_tx']
 
     bitcoind.generate_block(1)
     for n in (l1, l2):
@@ -1465,6 +1466,7 @@ def test_splice_confirms_after_mutual_close(node_factory, bitcoind):
     chan = only_one(l1.rpc.listpeerchannels()['channels'])
     assert chan['funding_txid'] == splice_txid
     assert chan['to_us_msat'] == 1100000000
+    assert chan['state'] == 'AWAITING_UNILATERAL'
     splice_out = chan['funding_outnum']
 
     # Restart within the rescan window, then past it, before any
@@ -1474,9 +1476,13 @@ def test_splice_confirms_after_mutual_close(node_factory, bitcoind):
     l1.stop()
     for _ in range(20):
         bitcoind.rpc.generateblock(bitcoind.rpc.getnewaddress(), [])
+    # Older releases left it in CLOSINGD_COMPLETE, maybe with a closing tx.
+    if os.getenv('TEST_DB_PROVIDER', 'sqlite3') == 'sqlite3':
+        l1.db_manip("UPDATE channels SET state=6, last_tx=x'{}'".format(close_tx.hex()))
     l1.start()
     l1.daemon.wait_for_log('Broadcasting txid {}'.format(commit_txid))
     chan = only_one(l1.rpc.listpeerchannels()['channels'])
+    assert chan['state'] == 'AWAITING_UNILATERAL'
     assert chan['funding_txid'] == splice_txid
     assert chan['to_us_msat'] == 1100000000
     bitcoind.generate_block(1, wait_for_mempool=1)

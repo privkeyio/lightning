@@ -328,6 +328,13 @@ static bool closing_fee_is_acceptable(struct lightningd *ld,
 	return true;
 }
 
+/* Upper locktime byte 0x20 and upper sequence byte 0x80. */
+bool is_commitment_shaped(const struct bitcoin_tx *tx)
+{
+	return (tx->wtx->locktime >> 24) == 0x20
+		&& (tx->wtx->inputs[0].sequence >> 24) == 0x80;
+}
+
 /* By policy we don't trust our subdaemons (much): before we store a
  * closing transaction as the channel's last tx and broadcast it, check it
  * really is a well-formed close of this channel.  It must spend exactly our
@@ -349,11 +356,9 @@ const char *close_tx_check(const tal_t *ctx,
 
 	/* A closing transaction has a standard nLockTime/nSequence (locktime
 	 * 0 or the negotiated value, sequence 0xFFFFFFF[DF]).  Anything shaped
-	 * like the commitment transactions we hand out - upper locktime byte
-	 * 0x20 and upper sequence byte 0x80 - is not a close, no
-	 * matter how its outputs happen to look. */
-	if ((tx->wtx->locktime >> 24) == 0x20
-	    && (tx->wtx->inputs[0].sequence >> 24) == 0x80)
+	 * like a commitment transaction is not a close, no matter how its
+	 * outputs happen to look. */
+	if (is_commitment_shaped(tx))
 		return tal_fmt(ctx, "is not shaped like a closing transaction");
 
 	for (size_t i = 0; i < tx->wtx->num_outputs; i++) {

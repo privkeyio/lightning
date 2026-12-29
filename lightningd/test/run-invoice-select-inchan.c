@@ -72,13 +72,6 @@ void channel_fail_permanent(struct channel *channel UNNEEDED,
 			    const char *fmt UNNEEDED,
 			    ...)
 { fprintf(stderr, "channel_fail_permanent called!\n"); abort(); }
-/* Generated stub for channel_fail_saw_onchain */
-void channel_fail_saw_onchain(struct channel *channel UNNEEDED,
-			      enum state_change reason UNNEEDED,
-			      const struct bitcoin_tx *tx UNNEEDED,
-			      const char *fmt UNNEEDED,
-			      ...)
-{ fprintf(stderr, "channel_fail_saw_onchain called!\n"); abort(); }
 /* Generated stub for channel_fail_transient */
 void channel_fail_transient(struct channel *channel UNNEEDED,
 			    bool disconnect UNNEEDED,
@@ -122,6 +115,13 @@ void channel_set_last_tx(struct channel *channel UNNEEDED,
 /* Generated stub for channel_set_scid */
 void channel_set_scid(struct channel *channel UNNEEDED, const struct short_channel_id *new_scid UNNEEDED)
 { fprintf(stderr, "channel_set_scid called!\n"); abort(); }
+/* Generated stub for channel_set_state */
+void channel_set_state(struct channel *channel UNNEEDED,
+		       enum channel_state old_state UNNEEDED,
+		       enum channel_state state UNNEEDED,
+		       enum state_change reason UNNEEDED,
+		       const char *why UNNEEDED)
+{ fprintf(stderr, "channel_set_state called!\n"); abort(); }
 /* Generated stub for channel_state_name */
 const char *channel_state_name(const struct channel *channel UNNEEDED)
 { fprintf(stderr, "channel_state_name called!\n"); abort(); }
@@ -437,6 +437,9 @@ void invoices_waitone(const tal_t *ctx UNNEEDED,
 		      void (*cb)(const u64 * UNNEEDED, void*) UNNEEDED,
 		      void *cbarg UNNEEDED)
 { fprintf(stderr, "invoices_waitone called!\n"); abort(); }
+/* Generated stub for is_commitment_shaped */
+bool is_commitment_shaped(const struct bitcoin_tx *tx UNNEEDED)
+{ fprintf(stderr, "is_commitment_shaped called!\n"); abort(); }
 /* Generated stub for json_add_log */
 void json_add_log(struct json_stream *result UNNEEDED,
 		  const struct log_book *log_book UNNEEDED,

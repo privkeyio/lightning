@@ -385,6 +385,12 @@ static void closed_inflight_splice_found(struct lightningd *ld,
 		adopt_opening_candidate(channel, inflight);
 	wallet_channel_save(ld->wallet, channel);
 	bitcoin_txid(tx, &txid);
+
+	/* The mutual close is off, so don't talk to the peer about it. */
+	if (channel->state == CLOSINGD_COMPLETE)
+		channel_set_state(channel, CLOSINGD_COMPLETE,
+				  AWAITING_UNILATERAL, REASON_UNKNOWN,
+				  "Inflight tx confirmed after mutual close");
 	channel_fail_permanent(channel,
 			       REASON_UNKNOWN,
 			       "Inflight tx confirmed after mutual close:"
@@ -576,6 +582,33 @@ void drop_to_chain(struct lightningd *ld, struct channel *channel,
 	}
 }
 
+/* Older releases stayed in CLOSINGD_COMPLETE after
+ * closed_inflight_splice_found(), and could even close mutually again, so
+ * last_tx isn't always the commitment we need. */
+static bool restore_inflight_commitment(struct channel *channel)
+{
+	const struct channel_inflight *inflight;
+
+	list_for_each(&channel->inflights, inflight, list) {
+		/* Not dual-open candidates: those can be our funding before
+		 * they confirm. */
+		if (!inflight->funding->splice_remote_funding
+		    || !inflight->last_tx
+		    || !bitcoin_outpoint_eq(&inflight->funding->outpoint,
+					    &channel->funding))
+			continue;
+		channel_set_last_tx(channel,
+				    bitcoin_tx_with_psbt(channel,
+							 inflight->last_tx->psbt),
+				    &inflight->last_sig);
+		return true;
+	}
+
+	return channel->last_tx
+		&& !invalid_last_tx(channel->last_tx)
+		&& is_commitment_shaped(channel->last_tx);
+}
+
 void resend_closing_transactions(struct lightningd *ld)
 {
 	struct peer *peer;
@@ -601,7 +634,15 @@ void resend_closing_transactions(struct lightningd *ld)
 			case CLOSED:
 				continue;
 			case CLOSINGD_COMPLETE:
-				drop_to_chain(ld, channel, true, NULL);
+				if (restore_inflight_commitment(channel)) {
+					channel_set_state(channel,
+							  CLOSINGD_COMPLETE,
+							  AWAITING_UNILATERAL,
+							  REASON_UNKNOWN,
+							  "Inflight tx confirmed after mutual close");
+					drop_to_chain(ld, channel, false, NULL);
+				} else
+					drop_to_chain(ld, channel, true, NULL);
 				continue;
 			case AWAITING_UNILATERAL:
 				drop_to_chain(ld, channel, false, NULL);
