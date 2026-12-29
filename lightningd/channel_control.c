@@ -1040,7 +1040,9 @@ static void splice_found(struct lightningd *ld,
 			       &inflight->funding->outpoint.txid))
 		splice_signed_succeed(cc, tx, outnum, inflight->funding_psbt);
 
-	assert(!inflight->scid);
+	/* splice_depth_cb stops watching once the channel has failed, so a
+	 * reorg may not have cleared this. */
+	tal_free(inflight->scid);
 	inflight->scid = tal(inflight, struct short_channel_id);
 
 	if (!mk_short_channel_id(inflight->scid,
