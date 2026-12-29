@@ -566,7 +566,8 @@ static void onchaind_replay(struct channel *channel)
 	assert(channel->onchaind_replay_watches);
 	assert(channel->num_onchain_spent_calls == 0);
 
-	bitcoind_getrawblockbyheight(channel,
+	/* Hangs off the watches, so it's gone if this replay is. */
+	bitcoind_getrawblockbyheight(channel->onchaind_replay_watches,
 				     channel->peer->ld->topology->bitcoind,
 				     channel->onchaind_replay_height,
 				     replay_block, channel);
@@ -2156,6 +2157,14 @@ enum watch_result onchaind_funding_spent(struct channel *channel,
 	return KEEP_WATCHING;
 }
 
+void onchaind_abandon_replay(struct channel *channel)
+{
+	channel->onchaind_replay_watches
+		= tal_free(channel->onchaind_replay_watches);
+	/* Any replies we were waiting for die with that onchaind. */
+	channel->num_onchain_spent_calls = 0;
+}
+
 /* Relaunch onchaind from the funding spend we recorded, and replay the chain
  * from there to rebuild its state and its watches.  Returns false if there's
  * nothing to do (no confirmed funding spend) or we couldn't launch it. */
@@ -2178,19 +2187,16 @@ static bool onchaind_restart(struct channel *channel)
 		 channel_state_name(channel), blockheight);
 
 	/* We're in replay mode (discard any left by an aborted one) */
-	tal_free(channel->onchaind_replay_watches);
+	onchaind_abandon_replay(channel);
 	channel->onchaind_replay_watches = new_htable(channel, replay_tx_hash);
 	channel->onchaind_replay_height = blockheight;
-	/* Any replies we were waiting for died with the previous onchaind. */
-	channel->num_onchain_spent_calls = 0;
 
 	onchaind_funding_spent(channel, tx, blockheight);
 
 	/* It logs the reason itself.  Don't leave the channel in replay mode,
 	 * or a later launch would never watch anything. */
 	if (!channel->owner) {
-		channel->onchaind_replay_watches
-			= tal_free(channel->onchaind_replay_watches);
+		onchaind_abandon_replay(channel);
 		return false;
 	}
 
