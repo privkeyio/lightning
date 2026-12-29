@@ -3360,6 +3360,7 @@ static struct command_result *json_stfu_channels(struct command *cmd,
 		cc->sigs_timer = NULL;
 		cc->claims_new = false;
 
+		log_debug(channel->log, "Asking channeld for quiescence");
 		subd_send_msg(channel->owner, take(towire_channeld_stfu(NULL)));
 	}
 
