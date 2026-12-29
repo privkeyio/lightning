@@ -421,6 +421,9 @@ bool invoices_resolve(struct invoices *invoices UNNEEDED,
 		      const struct json_escape *label UNNEEDED,
 		      const struct bitcoin_outpoint *outpoint UNNEEDED)
 { fprintf(stderr, "invoices_resolve called!\n"); abort(); }
+/* Generated stub for is_commitment_shaped */
+bool is_commitment_shaped(const struct bitcoin_tx *tx UNNEEDED)
+{ fprintf(stderr, "is_commitment_shaped called!\n"); abort(); }
 /* Generated stub for json_add_log */
 void json_add_log(struct json_stream *result UNNEEDED,
 		  const struct log_book *log_book UNNEEDED,

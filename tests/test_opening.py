@@ -4636,6 +4636,16 @@ def test_rbf_candidate_confirms_after_mutual_close(node_factory, bitcoind):
     chan = only_one(l1.rpc.listpeerchannels()['channels'])
     assert chan['funding_txid'] == first_txid
     assert chan['to_us_msat'] == chan_amount * 1000
+    assert chan['state'] == 'AWAITING_UNILATERAL'
+
+    # Older releases left it in CLOSINGD_COMPLETE.
+    l1.stop()
+    if os.getenv('TEST_DB_PROVIDER', 'sqlite3') == 'sqlite3':
+        l1.db_manip("UPDATE channels SET state=6")
+    l1.start()
+    chan = only_one(l1.rpc.listpeerchannels()['channels'])
+    assert chan['funding_txid'] == first_txid
+    assert chan['state'] == 'AWAITING_UNILATERAL'
 
     bitcoind.generate_block(1, wait_for_mempool=1)
     for n in (l1, l2):

@@ -9,6 +9,9 @@ struct channel;
 struct lightningd;
 struct peer_fd;
 
+/* Is this shaped like the commitment transactions we hand out? */
+bool is_commitment_shaped(const struct bitcoin_tx *tx);
+
 /* Sanity-check a close tx from a (simple)closing subdaemon before
  * we store and broadcast it: exactly one input spending our funding outpoint,
  * a closing-shaped tx (not a commitment), and every output to a known shutdown
