@@ -12308,6 +12308,7 @@
         "The following error codes may occur:",
         "",
         "- -32602: The splice failed before it was signed: a bad parameter, or an error from a command it calls on the way, such as lightning-splice\\_init(7), whose message it gives.",
+        "- 358: A splice on the channel waits for the peer (for its *tx_signatures*, say), and nothing can splice the channel until that ends; or a command it calls on the way, such as lightning-splice\\_init(7), failed with 358, whose message it gives.",
         "- 364: The splice may still confirm, so look for its *txid* before splicing again: lightning-splice\\_signed(7) or lightning-splice\\_update(7) failed with 364, whose *data* it passes on; or it failed on one channel after another channel's splice\\_signed had succeeded, and its *data* has the *txid*.",
         "- Any other error of lightning-splice\\_signed(7), with its code and *data*."
       ],
@@ -35643,6 +35644,7 @@
         "The following error codes may occur:",
         "",
         "- -32602: The splice failed before it was signed: a bad parameter, or an error from a command it calls on the way, such as lightning-splice\\_init(7), whose message it gives.",
+        "- 358: A splice on the channel waits for the peer (for its *tx_signatures*, say), and nothing can splice the channel until that ends; or a command it calls on the way, such as lightning-splice\\_init(7), failed with 358, whose message it gives.",
         "- 364: The splice may still confirm, so look for its *txid* before splicing again: lightning-splice\\_signed(7) or lightning-splice\\_update(7) failed with 364, whose *data* it passes on.",
         "- Any other error of lightning-splice\\_signed(7), with its code and *data*."
       ],
@@ -35728,6 +35730,7 @@
         "The following error codes may occur:",
         "",
         "- -32602: The splice failed before it was signed: a bad parameter, or an error from a command it calls on the way, such as lightning-splice\\_init(7), whose message it gives.",
+        "- 358: A splice on the channel waits for the peer (for its *tx_signatures*, say), and nothing can splice the channel until that ends; or a command it calls on the way, such as lightning-splice\\_init(7), failed with 358, whose message it gives.",
         "- 364: The splice may still confirm, so look for its *txid* before splicing again: lightning-splice\\_signed(7) or lightning-splice\\_update(7) failed with 364, whose *data* it passes on.",
         "- Any other error of lightning-splice\\_signed(7), with its code and *data*."
       ],

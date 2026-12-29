@@ -2587,8 +2587,9 @@ def test_splice_init_while_peer_sigs_missing(node_factory, bitcoind):
     # So do splicein and spliceout, which start with stfu_channels.
     for cmd in (l1.rpc.splicein, l1.rpc.spliceout):
         with pytest.raises(RpcError, match=r"take a splice command while a"
-                           r" splice waits for the peer"):
+                           r" splice waits for the peer") as err:
             cmd(chan_id, "100000")
+        assert err.value.error['code'] == 358
 
     l1.rpc.disconnect(l2.info['id'], force=True)
     l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
@@ -2631,7 +2632,7 @@ def test_splicein_while_peer_splice_awaits_sigs(node_factory, bitcoind):
     with pytest.raises(RpcError, match=r"take a splice command while a"
                        r" splice waits for the peer") as err:
         l1.rpc.splicein(chan_id, "100000")
-    assert err.value.error['code'] != 364
+    assert err.value.error['code'] == 358
     assert 'txid' not in (err.value.error.get('data') or {})
 
     l2.rpc.disconnect(l1.info['id'], force=True)
@@ -2652,8 +2653,8 @@ def test_splicein_during_peer_splice_negotiation(node_factory, bitcoind, executo
     """We run splicein while the peer is still negotiating its own splice,
     so channeld only reads our stfu once that splice waits for lightningd,
     which queues it, and then waits for the peer's tx_signatures, which
-    never come.  splicein fails at once rather than wait for them, and so
-    does a second, rather than find the first still in progress.  The
+    never come.  splicein fails at once with 358 rather than wait for them,
+    and so does a second, rather than find the first in progress (355).  The
     reconnect gets the peer's signatures, and its splice confirms."""
     disconnect = ['$WIRE_TX_SIGNATURES']
     # A dual-funded open sends tx_signatures too.
@@ -2684,11 +2685,13 @@ def test_splicein_during_peer_splice_negotiation(node_factory, bitcoind, executo
                              r'Splice: Awaiting signature message',
                              r'Refusing WIRE_CHANNELD_STFU while waiting for the peer'])
     with pytest.raises(RpcError, match=r"take a splice command while a"
-                       r" splice waits for the peer"):
+                       r" splice waits for the peer") as err:
         fut.result(TIMEOUT)
+    assert err.value.error['code'] == 358
     with pytest.raises(RpcError, match=r"take a splice command while a"
-                       r" splice waits for the peer"):
+                       r" splice waits for the peer") as err:
         l1.rpc.splicein(chan_id, "100000")
+    assert err.value.error['code'] == 358
 
     result = l2.rpc.signpsbt(result['psbt'])
     txid = l2.rpc.splice_signed(chan_id, result['signed_psbt'])['txid']
