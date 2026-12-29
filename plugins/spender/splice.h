@@ -49,6 +49,9 @@ struct splice_cmd {
 	int wallet_inputs_to_signed;
 	/* Final result */
 	struct bitcoin_txid final_txid;
+	/* Has a channel's splice_signed succeeded?  Then final_txid may
+	 * confirm, whatever fails after. */
+	bool signed_one;
 	/* Has the fee been calculated yet */
 	bool fee_calculated;
 	/* The amount of sats provided by the user in the inital psbt */

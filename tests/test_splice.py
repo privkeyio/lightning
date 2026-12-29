@@ -1,12 +1,13 @@
 from fixtures import *  # noqa: F401,F403
 from pathlib import Path
-from pyln.client import Millisatoshi
+from pyln.client import Millisatoshi, RpcError
+from pyln.testing.utils import EXPERIMENTAL_DUAL_FUND
 import pytest
 import re
 import unittest
 from utils import (
     bkpr_account_balance, check_coin_moves, first_channel_id,
-    TEST_NETWORK, only_one, wait_for
+    TEST_NETWORK, only_one, wait_for, sync_blockheight
 )
 
 
@@ -477,6 +478,97 @@ def test_script_two_chan_splice_out(node_factory, bitcoind):
 
     inv = l3.rpc.invoice(10000, '3', 'no_3')
     l2.rpc.pay(inv['bolt11'])
+
+
+def reconnect_and_lock(bitcoind, l1, l2, l3, txid, mine_first):
+    """l2 reconnects to l3, which dropped during a splice over l2's channels
+    with l1 and l3, and the splice is mined, before the reconnect if
+    mine_first: every channel locks it."""
+    if mine_first:
+        bitcoind.generate_block(6, wait_for_mempool=txid)
+        sync_blockheight(bitcoind, [l1, l2, l3])
+    l2.rpc.connect(l3.info['id'], 'localhost', l3.port)
+    l2.daemon.wait_for_log(r'Resuming splice negotation')
+    if mine_first:
+        # channeld hears of the depth at the next block.
+        bitcoind.generate_block(1)
+    else:
+        bitcoind.generate_block(6, wait_for_mempool=txid)
+    for n, count in ((l1, 1), (l2, 2), (l3, 1)):
+        wait_for(lambda: [c['state'] for c in n.rpc.listpeerchannels()['channels']]
+                 == ['CHANNELD_NORMAL'] * count)
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+@pytest.mark.parametrize("mine_first", [False, True])
+def test_script_two_chan_splice_second_peer_drops(node_factory, bitcoind, mine_first):
+    """A splice over two channels, whose second peer drops once it has sent
+    its tx_signatures, fails with 364 and the splice's txid: our signatures
+    may be out already, and the reconnect finishes the splice.  Also if the
+    splice is mined before the second peer is back: the second channel
+    still locks it."""
+    disconnect = ['+WIRE_TX_SIGNATURES']
+    # A dual-funded open sends tx_signatures too.
+    if EXPERIMENTAL_DUAL_FUND:
+        disconnect = ['=WIRE_TX_SIGNATURES'] + disconnect
+    l1, l2, l3 = node_factory.line_graph(3, fundamount=1000000, wait_for_announce=True,
+                                         opts=[{},
+                                               {'may_reconnect': True,
+                                                'dev-no-reconnect': None},
+                                               {'may_reconnect': True,
+                                                'dev-no-reconnect': None,
+                                                'disconnect': disconnect}])
+
+    inv = l2.rpc.invoice(100000000, '1', 'no_1')
+    l1.rpc.pay(inv['bolt11'])
+
+    chan_id1 = l2.get_channel_id(l1)
+    chan_id2 = l2.get_channel_id(l3)
+
+    with pytest.raises(RpcError, match=r'so it may still confirm') as err:
+        l2.rpc.splice(f"{chan_id1} -> 90000; {chan_id2} -> 100000")
+    assert err.value.error['code'] == 364
+    txid = err.value.error['data']['txid']
+
+    reconnect_and_lock(bitcoind, l1, l2, l3, txid, mine_first)
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+@pytest.mark.parametrize("mine_first", [False, True])
+def test_script_two_chan_splice_in_second_peer_drops(node_factory, bitcoind, mine_first):
+    """As test_script_two_chan_splice_second_peer_drops, with our wallet's
+    funds going into both channels: the second channel's splice_signed never
+    reaches channeld, so its splice lacks our wallet's signatures until the
+    first channel's completes the tx.  The reconnect then resumes it, rather
+    than abort it, which l3 would refuse, having sent its tx_signatures, and
+    close the channel."""
+    disconnect = ['+WIRE_TX_SIGNATURES']
+    # A dual-funded open sends tx_signatures too.
+    if EXPERIMENTAL_DUAL_FUND:
+        disconnect = ['=WIRE_TX_SIGNATURES'] + disconnect
+    l1, l2, l3 = node_factory.line_graph(3, fundamount=1000000, wait_for_announce=True,
+                                         opts=[{},
+                                               {'may_reconnect': True,
+                                                'dev-no-reconnect': None},
+                                               {'may_reconnect': True,
+                                                'dev-no-reconnect': None,
+                                                'disconnect': disconnect}])
+
+    chan_id1 = l2.get_channel_id(l1)
+    chan_id2 = l2.get_channel_id(l3)
+
+    with pytest.raises(RpcError, match=r'so it may still confirm') as err:
+        l2.rpc.splice(f"wallet -> 250000; 100000 -> {chan_id1}; 100000 -> {chan_id2}")
+    assert err.value.error['code'] == 364
+    txid = err.value.error['data']['txid']
+
+    reconnect_and_lock(bitcoind, l1, l2, l3, txid, mine_first)
+    for n in (l2, l3):
+        assert not n.daemon.is_in_log(r'Peer permanent failure')
 
 
 @pytest.mark.openchannel('v1')
@@ -968,3 +1060,42 @@ def test_splice_aggravated_close(node_factory, bitcoind, chainparams, restart_no
 
     state_change_re = re.compile(r'State changed from \S+ to FUNDING_SPEND_SEEN')
     assert len([l for l in l2.daemon.logs if state_change_re.search(l)]) == 1
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@pytest.mark.parametrize("command", ["dev-splice", "splicein", "spliceout"])
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+def test_script_splice_signed_error_passed_on(node_factory, bitcoind, command):
+    """dev-splice, splicein and spliceout pass splice_signed's error code and
+    data on: when the broadcast fails, 364 (the splice may still confirm),
+    with the signed splice to broadcast by hand."""
+    l1, l2 = node_factory.line_graph(2, fundamount=1000000, wait_for_announce=True)
+    chan_id = l1.get_channel_id(l2)
+
+    def failing_sendrawtransaction(r):
+        return {'id': r['id'], 'result': None,
+                'error': {'code': -26, 'message': 'min relay fee not met'}}
+
+    # Both nodes broadcast the splice once it's signed: neither gets it out.
+    for n in (l1, l2):
+        n.daemon.rpcproxy.mock_rpc('sendrawtransaction',
+                                   failing_sendrawtransaction)
+
+    with pytest.raises(RpcError, match=r'error broadcasting it') as err:
+        if command == "dev-splice":
+            l1.rpc.splice(f"wallet -> 100000+fee; 100000 -> {chan_id}")
+        elif command == "splicein":
+            l1.rpc.splicein(chan_id, "100000")
+        else:
+            l1.rpc.spliceout(chan_id, "100000")
+    assert err.value.error['code'] == 364
+    data = err.value.error['data']
+    assert bitcoind.rpc.decoderawtransaction(data['tx'])['txid'] == data['txid']
+
+    for n in (l1, l2):
+        n.daemon.rpcproxy.mock_rpc('sendrawtransaction', None)
+    bitcoind.rpc.sendrawtransaction(data['tx'])
+    bitcoind.generate_block(6, wait_for_mempool=data['txid'])
+    l1.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
+    l2.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')

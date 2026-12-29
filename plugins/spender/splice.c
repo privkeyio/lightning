@@ -18,6 +18,8 @@ struct abort_pkg {
 	struct splice_cmd *splice_cmd;
 	enum jsonrpc_errcode code;
 	char *str;
+	/* The error's data, as JSON, or NULL */
+	char *data;
 };
 
 static const char *cmd_state_string(enum splice_cmd_state state)
@@ -94,9 +96,27 @@ static struct command_result *make_error(struct command *cmd,
 {
 	struct splice_cmd *splice_cmd = abort_pkg->splice_cmd;
 	char *str = abort_pkg->str;
-	struct json_stream *response = jsonrpc_stream_fail(cmd,
-							   abort_pkg->code,
-							   str ?: phase);
+	struct json_stream *response;
+
+	/* Once a channel's splice_signed has succeeded, the splice may confirm
+	 * whatever fails after, so say so, with its txid. */
+	if (splice_cmd->signed_one
+	    && abort_pkg->code != SPLICE_MAY_BE_COMMITTED) {
+		const char *txid = fmt_bitcoin_txid(tmpctx,
+						    &splice_cmd->final_txid);
+
+		str = tal_fmt(abort_pkg, "%s; splice %s is already signed"
+			      " for another channel, so it may still confirm",
+			      str ?: phase, txid);
+		abort_pkg->code = SPLICE_MAY_BE_COMMITTED;
+		abort_pkg->data = tal_fmt(abort_pkg, "{\"txid\":\"%s\"}", txid);
+	}
+
+	response = jsonrpc_stream_fail(cmd, abort_pkg->code, str ?: phase);
+
+	if (abort_pkg->data)
+		json_add_jsonstr(response, "data", abort_pkg->data,
+				 strlen(abort_pkg->data));
 
 	if (splice_cmd->debug_log) {
 		json_array_start(response, "log");
@@ -205,6 +225,13 @@ static struct command_result *do_fail(struct command *cmd,
 	abort_pkg->splice_cmd = tal_steal(abort_pkg, splice_cmd);
 	abort_pkg->str = tal_strdup(abort_pkg, str);
 	abort_pkg->code = code;
+	abort_pkg->data = NULL;
+
+	/* Once a channel's splice_signed has succeeded, the splice may confirm
+	 * (a reconnect can finish it on the other channels too): leave it be,
+	 * neither aborting it nor unreserving its inputs. */
+	if (splice_cmd->signed_one)
+		return make_error(cmd, abort_pkg, "do_fail");
 
 	req = jsonrpc_request_start(cmd, "abort_channels",
 				    abort_get_result, abort_get_error, abort_pkg);
@@ -230,16 +257,64 @@ static struct command_result *do_fail(struct command *cmd,
 	return send_outreq(req);
 }
 
+/* Fail with a command's own code and data, as they are, without aborting
+ * the splice or unreserving its inputs: for splice_signed, and for any
+ * command failing with 364, whose splice may still confirm. */
+static struct command_result *pass_error_on(struct command *cmd,
+					    struct splice_cmd *splice_cmd,
+					    const char *buf,
+					    const jsmntok_t *error,
+					    const char *phase)
+{
+	struct abort_pkg *abort_pkg;
+	const jsmntok_t *code_tok, *data_tok;
+
+	splice_cmd->wetrun = false;
+
+	abort_pkg = tal(cmd->plugin, struct abort_pkg);
+	abort_pkg->splice_cmd = tal_steal(abort_pkg, splice_cmd);
+	abort_pkg->str = tal_strndup(abort_pkg, buf + error->start,
+				     error->end - error->start);
+	code_tok = json_get_member(buf, error, "code");
+	if (!code_tok
+	    || !json_to_jsonrpc_errcode(buf, code_tok, &abort_pkg->code))
+		abort_pkg->code = -1;
+	data_tok = json_get_member(buf, error, "data");
+	abort_pkg->data = data_tok
+		? tal_strndup(abort_pkg, json_tok_full(buf, data_tok),
+			      json_tok_full_len(data_tok))
+		: NULL;
+
+	return make_error(cmd, abort_pkg, phase);
+}
+
+static bool error_may_be_committed(const char *buf, const jsmntok_t *error)
+{
+	const jsmntok_t *code_tok = json_get_member(buf, error, "code");
+	enum jsonrpc_errcode code;
+
+	return code_tok && json_to_jsonrpc_errcode(buf, code_tok, &code)
+		&& code == SPLICE_MAY_BE_COMMITTED;
+}
+
 static struct command_result *splice_error(struct command *cmd,
 					   const char *methodname,
 					   const char *buf,
 					   const jsmntok_t *error,
 					   struct splice_cmd *splice_cmd)
 {
-	char *str = tal_fmt(NULL, "%s: %.*s",
-			    methodname,
-			    error->end - error->start,
-			    buf + error->start);
+	char *str;
+
+	/* A splice_update (say) whose splice the next reconnect finishes
+	 * without us fails with 364 and its txid: pass that on, and leave the
+	 * splice be. */
+	if (error_may_be_committed(buf, error))
+		return pass_error_on(cmd, splice_cmd, buf, error, methodname);
+
+	str = tal_fmt(NULL, "%s: %.*s",
+		      methodname,
+		      error->end - error->start,
+		      buf + error->start);
 
 	return do_fail(cmd, splice_cmd, JSONRPC2_INVALID_PARAMS, take(str));
 }
@@ -1207,6 +1282,7 @@ static struct command_result *splice_signed_get_result(struct command *cmd,
 	if (!json_to_txid(buf, tok, &splice_cmd->final_txid))
 		return command_fail_badparam(cmd, "txid", buf,
 					     tok, "invalid txid");
+	splice_cmd->signed_one = true;
 
 	splice_cmd->states[index]->state = SPLICE_CMD_DONE;
 
@@ -1220,19 +1296,13 @@ static struct command_result *splice_signed_error_pkg(struct command *cmd,
 						      struct splice_index_pkg *pkg)
 {
 	struct splice_cmd *splice_cmd = pkg->splice_cmd;
-	struct abort_pkg *abort_pkg;
-
-	splice_cmd->wetrun = false;
-
-	abort_pkg = tal(cmd->plugin, struct abort_pkg);
-	abort_pkg->splice_cmd = tal_steal(abort_pkg, pkg->splice_cmd);
-	abort_pkg->str = tal_strndup(abort_pkg, buf + error->start,
-				     error->end - error->start);
-	abort_pkg->code = -1;
 
 	tal_free(pkg);
 
-	return make_error(cmd, abort_pkg, "splice_signed_error");
+	/* Pass splice_signed's code and data on: 364 (the splice may still
+	 * confirm) and its txid matter to our caller. */
+	return pass_error_on(cmd, splice_cmd, buf, error,
+			     "splice_signed_error");
 }
 
 static struct command_result *splice_signed(struct command *cmd,
@@ -1299,6 +1369,7 @@ static struct command_result *handle_wetrun(struct command *cmd,
 	abort_pkg = tal(cmd->plugin, struct abort_pkg);
 	abort_pkg->splice_cmd = tal_steal(abort_pkg, splice_cmd);
 	abort_pkg->str = NULL;
+	abort_pkg->data = NULL;
 
 	req = jsonrpc_request_start(cmd, "abort_channels",
 				    abort_get_result, abort_get_error, abort_pkg);
@@ -2268,6 +2339,7 @@ json_splice(struct command *cmd, const char *buf, const jsmntok_t *params)
 	splice_cmd->debug_counter = 0;
 	splice_cmd->needed_funds = AMOUNT_SAT(0);
 	memset(&splice_cmd->final_txid, 0, sizeof(splice_cmd->final_txid));
+	splice_cmd->signed_one = false;
 
 	/* If script validates as json, parse it as json instead */
 	if (json) {
@@ -2330,6 +2402,7 @@ json_splicein(struct command *cmd, const char *buf, const jsmntok_t *params)
 	splice_cmd->debug_counter = 0;
 	splice_cmd->needed_funds = AMOUNT_SAT(0);
 	memset(&splice_cmd->final_txid, 0, sizeof(splice_cmd->final_txid));
+	splice_cmd->signed_one = false;
 
 	req = jsonrpc_request_start(cmd, "listpeerchannels",
 				    listpeerchannels_get_result,
@@ -2381,6 +2454,7 @@ json_spliceout(struct command *cmd, const char *buf, const jsmntok_t *params)
 	splice_cmd->debug_counter = 0;
 	splice_cmd->needed_funds = AMOUNT_SAT(0);
 	memset(&splice_cmd->final_txid, 0, sizeof(splice_cmd->final_txid));
+	splice_cmd->signed_one = false;
 
 	req = jsonrpc_request_start(cmd, "listpeerchannels",
 				    listpeerchannels_get_result,

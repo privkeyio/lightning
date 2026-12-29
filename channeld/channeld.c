@@ -207,6 +207,9 @@ struct peer {
 	/* Never send splice tx_signatures first */
 	bool dev_splice_sign_second;
 
+	/* Always send splice tx_signatures first */
+	bool dev_splice_sign_first;
+
 	/* Information used for reestablishment. */
 	bool last_was_revoke;
 	struct changed_htlc *last_sent_commit;
@@ -709,6 +712,77 @@ static void handle_peer_announcement_signatures(struct peer *peer, const u8 *msg
 							      remote_scid,
 							      &remote_node_sig,
 							      &remote_bitcoin_sig)));
+}
+
+/* A message from lightningd while a splice waits for the peer.  A splice
+ * command (or the stfu that splicein and spliceout start with) can't run
+ * until that wait ends, which it may never do (a peer that never sends its
+ * tx_signatures, say), so refuse it now, rather than leave it waiting: once
+ * splice_signed has failed at --splice-sigs-wait, another can come.
+ * Anything else waits until we're done, as in master_wait_sync_reply(). */
+static void splice_master_in(struct peer *peer)
+{
+	u8 *msg = wire_sync_read(NULL, MASTER_FD);
+
+	if (!msg)
+		status_failed(STATUS_FAIL_MASTER_IO,
+			      "Can't read command: %s", strerror(errno));
+
+	switch ((enum channeld_wire)fromwire_peektype(msg)) {
+	case WIRE_CHANNELD_STFU:
+	case WIRE_CHANNELD_SPLICE_INIT:
+	case WIRE_CHANNELD_SPLICE_UPDATE:
+	case WIRE_CHANNELD_SPLICE_SIGNED:
+		status_debug("Refusing %s while waiting for the peer",
+			     channeld_wire_name(fromwire_peektype(msg)));
+		tal_free(msg);
+		wire_sync_write(MASTER_FD,
+				take(towire_channeld_splice_state_error(NULL,
+					"Can't take a splice command while a"
+					" splice waits for the peer (for its"
+					" tx_signatures, say)")));
+		return;
+	default:
+		break;
+	}
+	msg_enqueue(peer->from_master, take(msg));
+}
+
+/* announcement_signatures can come at any time once the funding is deep
+ * enough (lightningd sends ours through connectd, whatever channeld is
+ * doing), and quiescence allows them.  During a splice, pass them on as
+ * peer_in() does, and read on. */
+static u8 *splice_peer_read(const tal_t *ctx, struct peer *peer)
+{
+	for (;;) {
+		fd_set rfds;
+		u8 *msg;
+
+		FD_ZERO(&rfds);
+		FD_SET(MASTER_FD, &rfds);
+		FD_SET(peer->pps->peer_fd, &rfds);
+		if (select(peer->pps->peer_fd + 1, &rfds, NULL, NULL, NULL) < 0) {
+			if (errno == EINTR)
+				continue;
+			status_failed(STATUS_FAIL_INTERNAL_ERROR,
+				      "select failed: %s", strerror(errno));
+		}
+		if (!FD_ISSET(peer->pps->peer_fd, &rfds)) {
+			splice_master_in(peer);
+			continue;
+		}
+
+		msg = peer_read(ctx, peer->pps);
+		if (fromwire_peektype(msg) != WIRE_ANNOUNCEMENT_SIGNATURES)
+			return msg;
+		handle_peer_announcement_signatures(peer, msg);
+		tal_free(msg);
+	}
+}
+
+static void splice_announcement_sigs(void *peer, const u8 *msg)
+{
+	handle_peer_announcement_signatures(peer, msg);
 }
 
 static void handle_peer_add_htlc(struct peer *peer, const u8 *msg)
@@ -2024,55 +2098,18 @@ static bool missing_user_signatures(const struct peer *peer,
 				   enum tx_role our_role,
 				   struct wally_psbt *psbt)
 {
-	u32 splice_funding_index;
+	bool missing;
+
 	if (!psbt) {
 		status_debug("missing_user_signatures called with NULL psbt");
 		return false;
 	}
 
-	splice_funding_index = find_channel_funding_input(psbt,
-							  &peer->channel->funding);
-	for (u32 i = 0; i < psbt->num_inputs; i++) {
-		struct wally_psbt_input *in = &psbt->inputs[i];
-		u64 in_serial;
-
-		if (!psbt_get_serial_id(&in->unknowns, &in_serial)) {
-			status_broken("missing_user_signatures PSBT input %"
-				      PRIu32" missing serial_id %s", i,
-				      fmt_wally_psbt(tmpctx, psbt));
-			return true;
-		}
-		status_debug("missing_user_signatures[%"PRIu32"], role: %"PRIu64
-			     ", our_role: %d, in->signatures: %zu"
-			     ", in->taproot_leaf_signatures.num_items: %zu"
-			     ", in->final_witness: %p"
-			     ", splice_funding_index: %"PRIu32
-			     ", wally_map_get_integer(0x13): %p",
-			     i, in_serial % 2, our_role,
-			     in->signatures.num_items,
-			     in->taproot_leaf_signatures.num_items,
-			     in->final_witness, splice_funding_index,
-			     wally_map_get_integer(&in->psbt_fields, 0x13));
-		if (in_serial % 2 == our_role && i != splice_funding_index) {
-			status_debug("missing_user_signatures passed role and"
-				     " not-funding-index check");
-			if (!in->signatures.num_items
-				&& !in->taproot_leaf_signatures.num_items
-				&& !in->final_witness
-				&& !wally_map_get_integer(&in->psbt_fields, 0x13)) {
-				status_debug("missing_user_signatures true");
-				return true;
-			}
-			status_debug("missing_user_signatures passed signature"
-				     " check");
-		}
-		else {
-			status_debug("missing_user_signatures skipping because"
-				     " not our role or is splice_funding");
-		}
-	}
-	status_debug("missing_user_signatures false");
-	return false;
+	missing = psbt_missing_role_sigs(psbt, our_role,
+					 &peer->channel->funding);
+	status_debug("missing_user_signatures %s",
+		     missing ? "true" : "false");
+	return missing;
 }
 
 /* `txid` is which tx to abort (aka remove inflight). NULL means just restart
@@ -3343,6 +3380,8 @@ static bool do_i_send_tx_sigs_first(struct peer *peer, struct wally_psbt *psbt,
 		return true;
 	if (peer->dev_splice_sign_second)
 		return false;
+	if (peer->dev_splice_sign_first)
+		return true;
 	return do_i_sign_first(peer, psbt, our_role, force_sign_first);
 }
 
@@ -3367,7 +3406,7 @@ static const u8 *peer_expect_msg_four(const tal_t *ctx,
 	u8 *msg;
 	enum peer_wire type;
 
-	msg = peer_read(ctx, peer->pps);
+	msg = splice_peer_read(ctx, peer);
 	type = fromwire_peektype(msg);
 	if (type != expect_type
 	    && type != second_allowed_type
@@ -4247,7 +4286,8 @@ static void resume_splice_negotiation(struct peer *peer,
 						      &their_commit->commit_signature,
 						      their_commit->htlc_signatures,
 						      inflight->locked_scid,
-						      inflight->i_sent_sigs);
+						      inflight->i_sent_sigs,
+						      false);
 		wire_sync_write(MASTER_FD, take(msg));
 	}
 
@@ -4342,7 +4382,8 @@ static void resume_splice_negotiation(struct peer *peer,
 		msg = towire_channeld_update_inflight(NULL, current_psbt,
 						      NULL, NULL, NULL,
 						      inflight->locked_scid,
-						      inflight->i_sent_sigs);
+						      inflight->i_sent_sigs,
+						      false);
 		wire_sync_write(MASTER_FD, take(msg));
 
 		/* Only send once lightningd has stored i_sent_sigs */
@@ -4372,7 +4413,7 @@ static void resume_splice_negotiation(struct peer *peer,
 		}
 		else {
 			status_debug("Splice: Awaiting signature message");
-			msg = peer_read(tmpctx, peer->pps);
+			msg = splice_peer_read(tmpctx, peer);
 			status_debug("Splice: Got peer message! (is signature?)");
 		}
 
@@ -4549,7 +4590,8 @@ static void resume_splice_negotiation(struct peer *peer,
 		msg = towire_channeld_update_inflight(NULL, current_psbt, NULL,
 						      NULL, NULL,
 						      inflight->locked_scid,
-						      inflight->i_sent_sigs);
+						      inflight->i_sent_sigs,
+						      false);
 		wire_sync_write(MASTER_FD, take(msg));
 	}
 
@@ -4732,6 +4774,8 @@ static void splice_accepter(struct peer *peer, const u8 *inmsg)
 
 	ictx = new_interactivetx_context(tmpctx, our_role,
 					 peer->pps, peer->channel_id);
+	ictx->announcement_sigs_fn = splice_announcement_sigs;
+	ictx->announcement_sigs_arg = peer;
 
 	type = fromwire_peektype(inmsg);
 
@@ -5147,6 +5191,8 @@ static void splice_initiator_user_finalized(struct peer *peer)
 
 	ictx = new_interactivetx_context(tmpctx, our_role,
 					 peer->pps, peer->channel_id);
+	ictx->announcement_sigs_fn = splice_announcement_sigs;
+	ictx->announcement_sigs_arg = peer;
 
 	ictx->next_update_fn = next_splice_step;
 	ictx->pause_when_complete = false;
@@ -5299,7 +5345,8 @@ static void splice_initiator_user_finalized(struct peer *peer)
 						 &their_commit->commit_signature,
 						 their_commit->htlc_signatures,
 						 new_inflight->locked_scid,
-						 new_inflight->i_sent_sigs);
+						 new_inflight->i_sent_sigs,
+						 false);
 	wire_sync_write(MASTER_FD, take(outmsg));
 
 	sign_first = do_i_send_tx_sigs_first(peer, new_inflight->psbt, our_role,
@@ -5338,6 +5385,8 @@ static void splice_initiator_user_update(struct peer *peer, const u8 *inmsg)
 
 	ictx = new_interactivetx_context(tmpctx, TX_INITIATOR,
 					 peer->pps, peer->channel_id);
+	ictx->announcement_sigs_fn = splice_announcement_sigs;
+	ictx->announcement_sigs_arg = peer;
 
 	if (!fromwire_channeld_splice_update(ictx, inmsg, &ictx->desired_psbt))
 		master_badmsg(WIRE_CHANNELD_SPLICE_UPDATE, inmsg);
@@ -5494,11 +5543,13 @@ static void splice_initiator_user_signed(struct peer *peer, const u8 *inmsg)
 	inflight->psbt = clone_psbt(inflight, signed_psbt);
 
 	/* Save the user provided signatures to DB incase we have to
-	 * restart and reestablish later. */
+	 * restart and reestablish later.  saves_user_sigs tells lightningd
+	 * that a reconnect now resumes this splice. */
 	outmsg = towire_channeld_update_inflight(NULL, inflight->psbt,
 						 NULL, NULL, NULL,
 						 inflight->locked_scid,
-						 inflight->i_sent_sigs);
+						 inflight->i_sent_sigs,
+						 true);
 
 	wire_sync_write(MASTER_FD, take(outmsg));
 
@@ -6994,7 +7045,8 @@ static void handle_funding_depth(struct peer *peer, const u8 *msg)
 									      NULL,
 									      NULL,
 									      inflight->locked_scid,
-									      inflight->i_sent_sigs);
+									      inflight->i_sent_sigs,
+									      false);
 					wire_sync_write(MASTER_FD, take(msg));
 					inflight_match = inflight;
 				}
@@ -7651,6 +7703,7 @@ static void init_channel(struct peer *peer)
 				    &peer->dev_splice_corrupt_shared_sig,
 				    &peer->dev_splice_corrupt_input_witness,
 				    &peer->dev_splice_sign_second,
+				    &peer->dev_splice_sign_first,
 				    &pbases,
 				    &peer->splice_state->inflights,
 				    &peer->local_alias,

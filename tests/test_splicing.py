@@ -4,11 +4,13 @@ from pyln.testing.utils import EXPERIMENTAL_DUAL_FUND, SLOW_MACHINE, VALGRIND
 import os
 import re
 import pytest
+import struct
 import threading
 import unittest
 import time
 from utils import (
-    sync_blockheight, wait_for, TEST_NETWORK, first_scid, only_one, TIMEOUT
+    sync_blockheight, wait_for, TEST_NETWORK, first_scid, only_one, TIMEOUT,
+    psbt_maps, psbt_join,
 )
 
 
@@ -2114,6 +2116,84 @@ def test_splice_reserve_leniency_ends_at_splice(node_factory, bitcoind, on_switc
         wait_for(lambda: n.daemon.is_in_log(r'Earlier reserves no longer apply'))
 
 
+def _announcement_sigs_nodes(node_factory):
+    """A channel waiting for announcement depth, just reconnected: on a new
+    connection, lightningd sends announcement_signatures again at the next
+    chance it gets, whatever channeld is doing, and the peer answers."""
+    l1, l2 = node_factory.line_graph(2, fundamount=1000000,
+                                     opts={'may_reconnect': True,
+                                           'dev-no-reconnect': None})
+    for n in (l1, l2):
+        n.daemon.wait_for_log(r'gossip state: .*->CGOSSIP_WAITING_FOR_ANNOUNCE_DEPTH')
+    # A feerate change after the reconnect would have them sent then, with
+    # its commitment: a payment carries any now.
+    l1.rpc.xpay(l2.rpc.invoice(10000, 'settle', 'settle')['bolt11'])
+    for n in (l1, l2):
+        wait_for(lambda: only_one(n.rpc.listpeerchannels()['channels'])['htlcs'] == [])
+    _reconnect(l1, l2)
+    l2.daemon.logs_catchup()
+    return l1, l2, l1.get_channel_id(l2), len(l2.daemon.logs)
+
+
+def _read_in_order(node, start, *regexes):
+    node.daemon.logs_catchup()
+    lines = iter(node.daemon.logs[start:])
+    for regex in regexes:
+        assert any(re.search(regex, line) for line in lines), regex
+
+
+def _finish_splice(l1, l2, chan_id, result, bitcoind):
+    result = l1.rpc.splice_update(chan_id, result['psbt'])
+    if not result['commitments_secured']:
+        result = l1.rpc.splice_update(chan_id, result['psbt'])
+    assert result['commitments_secured'] is True
+    result = l1.rpc.signpsbt(result['psbt'])
+    result = l1.rpc.splice_signed(chan_id, result['signed_psbt'])
+    l2.daemon.wait_for_log(r'channeld-chan#[0-9]*: peer_in WIRE_TX_SIGNATURES')
+    for n in (l1, l2):
+        assert not n.daemon.is_in_log(r'Splicing got incorrect message'
+                                      r'|Got incorrect message from peer'
+                                      r'|Received invalid message from peer')
+    wait_for(lambda: result['txid'] in bitcoind.rpc.getrawmempool())
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+def test_splice_announcement_sigs_during_tx_signatures(node_factory, bitcoind):
+    """Here the chance is l2's channel going to CHANNELD_AWAITING_SPLICE.
+    l1's answer reaches l2 while it waits for l1's tx_signatures, having
+    sent its own: l2 passes them on and keeps waiting."""
+    l1, l2, chan_id, l2_log_start = _announcement_sigs_nodes(node_factory)
+
+    funds_result = l1.rpc.fundpsbt("111722sat", 0, 0, excess_as_change=True)
+    result = l1.rpc.splice_init(chan_id, 100000, funds_result['psbt'])
+    _finish_splice(l1, l2, chan_id, result, bitcoind)
+    _read_in_order(l2, l2_log_start,
+                   r'Splice: Awaiting signature message',
+                   r'channeld-chan#[0-9]*: peer_in WIRE_ANNOUNCEMENT_SIGNATURES',
+                   r'channeld-chan#[0-9]*: peer_in WIRE_TX_SIGNATURES')
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+def test_splice_announcement_sigs_during_construction(node_factory, bitcoind):
+    """Here the chance is a block, while l2 waits for l1's first
+    interactive-tx message: l2 passes l1's on and keeps building."""
+    l1, l2, chan_id, l2_log_start = _announcement_sigs_nodes(node_factory)
+
+    funds_result = l1.rpc.fundpsbt("111722sat", 0, 0, excess_as_change=True)
+    result = l1.rpc.splice_init(chan_id, 100000, funds_result['psbt'])
+    bitcoind.generate_block(1)
+    l2.daemon.wait_for_log(r'channeld-chan#[0-9]*: peer_in WIRE_ANNOUNCEMENT_SIGNATURES')
+    _finish_splice(l1, l2, chan_id, result, bitcoind)
+    _read_in_order(l2, l2_log_start,
+                   r'channeld-chan#[0-9]*: peer_out WIRE_SPLICE_ACK',
+                   r'channeld-chan#[0-9]*: peer_in WIRE_ANNOUNCEMENT_SIGNATURES',
+                   r'channeld-chan#[0-9]*: peer_in WIRE_TX_ADD_INPUT')
+
+
 @pytest.mark.openchannel('v1')
 @pytest.mark.openchannel('v2')
 @unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
@@ -2453,6 +2533,102 @@ def test_splice_rbf_feerate_too_low_peer_refuses(node_factory, bitcoind):
     l1.rpc.unreserveinputs(funds['psbt'])
 
     check_splice_survives(l1, l2, bitcoind, splice_txid)
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+def test_splice_init_while_peer_sigs_missing(node_factory, bitcoind):
+    """Once splice_signed fails at --splice-sigs-wait, channeld still waits
+    for the peer's tx_signatures.  splice_init (an RBF) then fails at once
+    with 358, rather than wait for them, maybe for ever, and so do splicein
+    and spliceout.  A reconnect gets them, and the splice confirms."""
+    disconnect = ['$WIRE_TX_SIGNATURES']
+    # A dual-funded open sends tx_signatures too.
+    if EXPERIMENTAL_DUAL_FUND:
+        disconnect = ['=WIRE_TX_SIGNATURES'] + disconnect
+    # We only wait for the peer's tx_signatures when we sign first.
+    l1, l2 = node_factory.line_graph(2, fundamount=1000000, wait_for_announce=True,
+                                     opts=[{'dev-splice-sign-first': None,
+                                            'dev-splice-rbf-any-feerate': None,
+                                            'splice-sigs-wait': 3,
+                                            'may_reconnect': True,
+                                            'allow_warning': True},
+                                           {'disconnect': disconnect,
+                                            'may_reconnect': True,
+                                            'allow_warning': True}])
+    chan_id = l1.get_channel_id(l2)
+
+    funds = l1.rpc.addpsbtoutput(100000)
+    result = l1.rpc.splice_init(chan_id, -105801, funds['psbt'])
+    result = l1.rpc.splice_update(chan_id, result['psbt'])
+    result = l1.rpc.splice_update(chan_id, result['psbt'])
+    assert result['commitments_secured'] is True
+    with pytest.raises(RpcError, match=r'have not come') as err:
+        l1.rpc.splice_signed(chan_id, result['psbt'])
+    assert err.value.error['code'] == 364
+    txid = err.value.error['data']['txid']
+
+    last_feerate = splice_feerate_of(l1, txid)
+    funds = l1.rpc.addpsbtoutput(100000)
+    with pytest.raises(RpcError, match=r"Can't take a splice command while a"
+                       r" splice waits for the peer") as err:
+        # A bare number is perkb.
+        l1.rpc.splice_init(chan_id, -105801, funds['psbt'],
+                           feerate_per_kw=last_feerate * 30 // 24 * 4)
+    assert err.value.error['code'] == 358
+    l1.rpc.unreserveinputs(funds['psbt'])
+    # So do splicein and spliceout, which start with stfu_channels.
+    for cmd in (l1.rpc.splicein, l1.rpc.spliceout):
+        with pytest.raises(RpcError, match=r"take a splice command while a"
+                           r" splice waits for the peer"):
+            cmd(chan_id, "100000")
+
+    l1.rpc.disconnect(l2.info['id'], force=True)
+    l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+    bitcoind.generate_block(6, wait_for_mempool=txid)
+    l1.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
+    l2.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+def test_splicein_while_peer_splice_awaits_sigs(node_factory, bitcoind):
+    """The peer splices in and keeps back its tx_signatures, so we wait for
+    them, and we run splicein: it fails at once, and when the peer then
+    disconnects, nothing reports the peer's splice as ours (364 and its
+    txid).  The reconnect gets the peer's signatures, and its splice
+    confirms."""
+    disconnect = ['$WIRE_TX_SIGNATURES']
+    # A dual-funded open sends tx_signatures too.
+    if EXPERIMENTAL_DUAL_FUND:
+        disconnect = ['=WIRE_TX_SIGNATURES'] + disconnect
+    l1, l2 = node_factory.line_graph(2, fundamount=1000000, wait_for_announce=True,
+                                     opts=[{'may_reconnect': True,
+                                            'allow_warning': True},
+                                           {'disconnect': disconnect,
+                                            'may_reconnect': True,
+                                            'allow_warning': True}])
+    chan_id = l1.get_channel_id(l2)
+
+    # l2 adds more, so l1 signs first and waits for l2's signatures.
+    l2.fundwallet(10**6)
+    sync_blockheight(bitcoind, [l1, l2])
+    txid = l2.rpc.splicein(chan_id, "100000")['txid']
+    l1.daemon.wait_for_log(r'Splice: Awaiting signature message')
+
+    with pytest.raises(RpcError, match=r"take a splice command while a"
+                       r" splice waits for the peer") as err:
+        l1.rpc.splicein(chan_id, "100000")
+    assert err.value.error['code'] != 364
+    assert 'txid' not in (err.value.error.get('data') or {})
+
+    l2.rpc.disconnect(l1.info['id'], force=True)
+    l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+    bitcoind.generate_block(6, wait_for_mempool=txid)
+    l1.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
+    l2.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
 
 
 def splice_we_signed_first(node, initiator, bitcoind):
@@ -2931,17 +3107,15 @@ def test_splice_late_broadcast_skips_stfu_channels(node_factory, bitcoind, execu
 @pytest.mark.openchannel('v1')
 @pytest.mark.openchannel('v2')
 @unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
-def test_splice_broadcast_skips_cmd_awaiting_sigs(node_factory, bitcoind, executor):
+def test_splice_broadcast_skips_cmd_awaiting_sigs(node_factory, bitcoind):
     """l2 starts a splice while its channeld waits for l1's tx_signatures:
-    l2's broadcast of l1's splice must not answer it."""
-    # Keeps l2's stfu_channels pending until its broadcast has completed.
-    delay = 10 if VALGRIND or SLOW_MACHINE or os.getenv('ASAN', '0') == '1' else 3
+    channeld refuses its stfu at once, rather than leave it waiting for
+    them (maybe for ever), so l2's broadcast of l1's splice has no command
+    of l2's to answer, and l1's splice goes through."""
     l1, l2 = node_factory.line_graph(2, fundamount=1000000, wait_for_announce=True,
                                      opts=[{'may_reconnect': True,
                                             'allow_warning': True},
-                                           {'dev-delay-confirmed-stfu': delay,
-                                            'log-level': ['debug', 'io:jsonrpc'],
-                                            'may_reconnect': True,
+                                           {'may_reconnect': True,
                                             'allow_warning': True}])
     chan_id = l1.get_channel_id(l2)
     l1.fundwallet(500000, addrtype="p2tr")
@@ -2957,21 +3131,15 @@ def test_splice_broadcast_skips_cmd_awaiting_sigs(node_factory, bitcoind, execut
     feerate = only_one(only_one(l2.rpc.listpeerchannels()['channels'])['inflight'])['feerate']
     last_feerate = int(feerate[:-len('perkw')])
 
-    # Its stfu_channels waits: channeld only reads it after the signatures.
-    fut = executor.submit(l2.rpc.splice,
-                          'wallet -> 50000 + fee@{}; 50000 -> {}'.format(last_feerate, chan_id))
-    l2.daemon.wait_for_log(r'stfu_channels#')
+    with pytest.raises(RpcError, match=r"take a splice command while a splice"
+                       r" waits for the peer"):
+        l2.rpc.splice('wallet -> 50000 + fee@{}; 50000 -> {}'.format(last_feerate, chan_id))
+    assert [p['active'] for p in l2.rpc.plugin_list()['plugins']
+            if p['name'].endswith('/spenderp')] == [True]
+
     result = l1.rpc.signpsbt(result['psbt'])
     txid = l1.rpc.splice_signed(chan_id, result['signed_psbt'])['txid']
     wait_for(lambda: txid in bitcoind.rpc.getrawmempool())
-
-    with pytest.raises(RpcError, match='at least {}'.format(last_feerate * 25 // 24)):
-        fut.result(TIMEOUT)
-    l2.rpc.getinfo()
-    assert [p['active'] for p in l2.rpc.plugin_list()['plugins']
-            if p['name'].endswith('/spenderp')] == [True]
-    l2.daemon.wait_for_log(r'Restarting channeld after tx_abort on CHANNELD_AWAITING_SPLICE')
-    l1.daemon.wait_for_log(r'Restarting channeld after tx_abort on CHANNELD_AWAITING_SPLICE')
 
     check_splice_survives(l1, l2, bitcoind, txid)
 
@@ -3018,6 +3186,36 @@ def test_splice_signed_psbt_above_max_supply(node_factory, bitcoind):
     bad = l1.rpc.addpsbtoutput(1100000000000001, bad)['psbt']
     with pytest.raises(RpcError, match='exceed max supply'):
         l1.rpc.splice_signed(chan_id, bad)
+
+    # The splice is still there to sign.
+    result = l1.rpc.splice_signed(chan_id, signed)
+    bitcoind.generate_block(6, wait_for_mempool=result['txid'])
+    l1.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+def test_splice_signed_conflicting_locktimes(node_factory, bitcoind):
+    """splice_signed refuses a PSBT one of whose inputs requires a time
+    locktime and another a height locktime, which leaves it no valid
+    locktime, rather than crash on it."""
+    l1, l2 = node_factory.line_graph(2, fundamount=1000000, wait_for_announce=True)
+    chan_id = l1.get_channel_id(l2)
+
+    funds_result = l1.rpc.fundpsbt("111722sat", 0, 0, excess_as_change=True)
+    result = l1.rpc.splice_init(chan_id, 100000, funds_result['psbt'])
+    result = l1.rpc.splice_update(chan_id, result['psbt'])
+    result = l1.rpc.splice_update(chan_id, result['psbt'])
+    assert result['commitments_secured'] is True
+    signed = l1.rpc.signpsbt(result['psbt'])['signed_psbt']
+
+    glob, inputs, outputs = psbt_maps(l1.rpc.setpsbtversion(signed, 2)['psbt'])
+    assert len(inputs) == 2
+    inputs[0].append((b'\x11', struct.pack('<I', 500000000)))
+    inputs[1].append((b'\x12', struct.pack('<I', 100)))
+    with pytest.raises(RpcError, match=r'Expected a PSBT'):
+        l1.rpc.splice_signed(chan_id, psbt_join(glob, inputs, outputs))
 
     # The splice is still there to sign.
     result = l1.rpc.splice_signed(chan_id, signed)
