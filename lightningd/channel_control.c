@@ -1588,6 +1588,15 @@ static void handle_peer_splice_locked(struct channel *channel, const u8 *msg)
 		return;
 	}
 
+	/* There's nothing left to lock */
+	if (bitcoin_outpoint_eq(&channel->funding, &inflight->funding->outpoint)) {
+		channel_internal_error(channel,
+				       "splice_locked for current funding %s",
+				       fmt_bitcoin_outpoint(tmpctx,
+							    &channel->funding));
+		return;
+	}
+
 	/* Stash prev funding data so we can log it after scid is updated
 	 * (to get the blockheight) */
 	prev_our_msats = channel->our_msat;
