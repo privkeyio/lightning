@@ -4650,3 +4650,68 @@ def test_rbf_candidate_confirms_after_mutual_close(node_factory, bitcoind):
     bitcoind.generate_block(1, wait_for_mempool=1)
     for n in (l1, l2):
         n.daemon.wait_for_log(r'Resolved FUNDING_TRANSACTION/FUNDING_OUTPUT by (OUR|THEIR)_UNILATERAL')
+
+
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+@pytest.mark.openchannel('v2')
+@pytest.mark.parametrize("resume", ["never", "before_mined", "after_mined"])
+def test_restart_uncommitted_rbf(node_factory, bitcoind, resume):
+    """After a restart, an RBF attempt the peer never sent its commitment
+    signature for doesn't open the channel, unless the peer resumes it."""
+    opts = {'may_reconnect': True, 'dev-no-reconnect': None, 'rescan': 15}
+    l1, l2 = node_factory.get_nodes(2, opts=[{**opts, 'disconnect': ['=WIRE_COMMITMENT_SIGNED',
+                                                                     '-WIRE_COMMITMENT_SIGNED']},
+                                             {**opts, 'funding-confirms': 3}])
+    l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+    chan_amount = 100000
+    l1.fundwallet(2**24)
+    res = l1.rpc.fundchannel(l2.info['id'], chan_amount)
+    chan_id = res['channel_id']
+    vin = only_one(bitcoind.rpc.decoderawtransaction(res['tx'])['vin'])
+    l1.daemon.wait_for_log(' to DUALOPEND_AWAITING_LOCKIN')
+
+    initpsbt = l1.rpc.utxopsbt(chan_amount, find_next_feerate(l1, l2), 42 + 172,
+                               ["{}:{}".format(vin['txid'], vin['vout'])],
+                               reservedok=True, excess_as_change=True)['psbt']
+    bump = l1.rpc.openchannel_bump(chan_id, chan_amount, initpsbt)
+    # This can return before we notice the disconnect.
+    try:
+        l1.rpc.openchannel_update(chan_id, bump['psbt'])
+    except RpcError:
+        pass
+
+    wait_for(lambda: len(l2.db_query("SELECT * FROM channel_funding_inflights")) == 2)
+    row = only_one(l2.db_query("SELECT funding_psbt FROM channel_funding_inflights WHERE last_tx IS NULL"))
+    signed = l1.rpc.signpsbt(base64.b64encode(row['funding_psbt']).decode())['signed_psbt']
+    tx = bitcoind.rpc.finalizepsbt(l1.rpc.setpsbtversion(signed, 0)['psbt'])['hex']
+    txid = bitcoind.rpc.decoderawtransaction(tx)['txid']
+    l2.restart()
+
+    if resume != "before_mined":
+        bitcoind.rpc.generateblock(bitcoind.rpc.getnewaddress(), [tx])
+        sync_blockheight(bitcoind, [l1, l2])
+
+    if resume == "never":
+        bitcoind.generate_block(3)
+        sync_blockheight(bitcoind, [l2])
+        assert only_one(l2.rpc.listpeerchannels()['channels'])['state'] == 'DUALOPEND_AWAITING_LOCKIN'
+
+        # The rescan sees it again.
+        l2.restart()
+        sync_blockheight(bitcoind, [l2])
+        assert only_one(l2.rpc.listpeerchannels()['channels'])['state'] == 'DUALOPEND_AWAITING_LOCKIN'
+        return
+
+    l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+    for n in (l1, l2):
+        wait_for(lambda: not n.db_query("SELECT * FROM channel_funding_inflights WHERE last_tx IS NULL"))
+    if resume == "before_mined":
+        l1.rpc.openchannel_signed(chan_id, signed)
+        bitcoind.rpc.generateblock(bitcoind.rpc.getnewaddress(), [tx])
+    bitcoind.generate_block(3)
+    sync_blockheight(bitcoind, [l2])
+    wait_for(lambda: only_one(l2.rpc.listpeerchannels()['channels']).get('short_channel_id') is not None)
+    assert only_one(l2.rpc.listpeerchannels()['channels'])['funding_txid'] == txid
+    if resume == "before_mined":
+        for n in (l1, l2):
+            wait_for(lambda: only_one(n.rpc.listpeerchannels()['channels'])['state'] == 'CHANNELD_NORMAL')

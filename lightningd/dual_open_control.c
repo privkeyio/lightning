@@ -1066,6 +1066,11 @@ static enum watch_result opening_depth_cb(struct lightningd *ld,
 	if (channel->state != DUALOPEND_AWAITING_LOCKIN)
 		return DELETE_WATCH;
 
+	/* We can't open on an RBF attempt until the peer sends its commitment
+	 * signature, which it can still do. */
+	if (!inflight->last_tx)
+		return KEEP_WATCHING;
+
 	/*~ Now we commit the channel to *this* candidate.  Both halves have to
 	 * move together: the scid says "we're confirmed", channel->funding says
 	 * "and this is the tx we confirmed".  We used to set the scid the
