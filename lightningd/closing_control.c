@@ -407,6 +407,13 @@ static void peer_received_closing_signature(struct channel *channel,
 	}
 	tx->chainparams = chainparams;
 
+	/* Older versions let a dual-funding peer close before we had one. */
+	if (!channel->last_tx) {
+		channel_internal_error(channel,
+				       "Closing without a commitment");
+		return;
+	}
+
 	const char *err = close_tx_check(tmpctx, channel, tx);
 	if (err) {
 		channel_internal_error(channel,

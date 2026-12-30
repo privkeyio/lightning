@@ -1729,6 +1729,24 @@ wallet_commit_channel(struct lightningd *ld,
 	return inflight;
 }
 
+static void refuse_shutdown(struct channel *channel, const char *why)
+{
+	struct lightningd *ld = channel->peer->ld;
+	u8 *warning = towire_warningfmt(tmpctx, &channel->cid, "%s", why);
+
+	/* Get connectd to send warning, and kill subd. */
+	subd_send_msg(ld->connectd,
+		      take(towire_connectd_peer_send_msg(NULL,
+							 &channel->peer->id,
+							 channel->peer->connectd_counter,
+							 warning)));
+	subd_send_msg(ld->connectd,
+		      take(towire_connectd_disconnect_peer(NULL,
+							   &channel->peer->id,
+							   channel->peer->connectd_counter)));
+	channel_disconnect(channel, LOG_INFORM, true, why);
+}
+
 static void handle_peer_wants_to_close(struct subd *dualopend,
 				       const u8 *msg)
 {
@@ -1758,6 +1776,12 @@ static void handle_peer_wants_to_close(struct subd *dualopend,
 		return;
 	}
 
+	/* There's nothing to close until they've sent commitment_signed. */
+	if (!channel->last_tx) {
+		refuse_shutdown(channel, "shutdown before commitment_signed");
+		return;
+	}
+
 	if (!fromwire_dualopend_got_shutdown(channel, msg, &scriptpubkey)) {
 		channel_internal_error(channel,
 				       "Bad DUALOPEND_GOT_SHUTDOWN: %s",
@@ -1777,23 +1801,9 @@ static void handle_peer_wants_to_close(struct subd *dualopend,
 	 *    - SHOULD send a `warning`
 	 */
 	if (!valid_shutdown_scriptpubkey(scriptpubkey, anysegwit, !anchors, false)) {
-		u8 *warning = towire_warningfmt(NULL,
-						&channel->cid,
-						"Bad shutdown scriptpubkey %s",
-						tal_hex(tmpctx, scriptpubkey));
-
-		/* Get connectd to send warning, and kill subd. */
-		subd_send_msg(ld->connectd,
-			      take(towire_connectd_peer_send_msg(NULL,
-								 &channel->peer->id,
-								 channel->peer->connectd_counter,
-								 warning)));
-		subd_send_msg(ld->connectd,
-			      take(towire_connectd_disconnect_peer(NULL,
-								&channel->peer->id,
-								channel->peer->connectd_counter)));
-		channel_fail_transient(channel, true, "Bad shutdown scriptpubkey %s",
-				       tal_hex(tmpctx, scriptpubkey));
+		refuse_shutdown(channel,
+				tal_fmt(tmpctx, "Bad shutdown scriptpubkey %s",
+					tal_hex(tmpctx, scriptpubkey)));
 		return;
 	}
 

@@ -4840,3 +4840,29 @@ def test_rbf_candidate_without_commitment_confirms(node_factory, bitcoind):
     bitcoind.generate_block(1, wait_for_mempool=1)
     sync_blockheight(bitcoind, [l2])
     assert only_one(l2.rpc.listpeerchannels()['channels'])['channel_id'] == chan_id
+
+
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+@unittest.skipIf(os.getenv('TEST_DB_PROVIDER', 'sqlite3') != 'sqlite3', "sqlite3-specific DB manip")
+@pytest.mark.openchannel('v2')
+def test_v2_shutdown_before_commitment(node_factory, bitcoind):
+    """The peer can't close before it has sent us its commitment signature."""
+    opts = {'may_reconnect': True, 'dev-no-reconnect': None, 'allow_warning': True}
+    l1, l2 = node_factory.get_nodes(2, opts=[{**opts, 'disconnect': ['$WIRE_COMMITMENT_SIGNED'] * 2}, opts])
+    l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+    l1.fundwallet(2**24)
+    psbt = l1.rpc.fundpsbt(100000, '7500perkw', 42 + 172, excess_as_change=True)['psbt']
+    init = l1.rpc.openchannel_init(l2.info['id'], 100000, psbt)
+    l1.rpc.openchannel_update(init['channel_id'], init['psbt'])
+
+    # Make l1 think it can close: DUALOPEND_OPEN_COMMITTED to
+    # DUALOPEND_AWAITING_LOCKIN.
+    l1.stop()
+    l1.db_manip("UPDATE channels SET state=12 WHERE state=11")
+    l1.start()
+    l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+    l2.daemon.wait_for_log('No commitment, not sending our sigs')
+
+    l1.rpc.close(l2.info['id'], 1)
+    l2.daemon.wait_for_log('shutdown before commitment_signed')
+    assert only_one(l2.rpc.listpeerchannels()['channels'])['state'] == 'DUALOPEND_OPEN_COMMIT_READY'
