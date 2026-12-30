@@ -4715,3 +4715,38 @@ def test_restart_uncommitted_rbf(node_factory, bitcoind, resume):
     if resume == "before_mined":
         for n in (l1, l2):
             wait_for(lambda: only_one(n.rpc.listpeerchannels()['channels'])['state'] == 'CHANNELD_NORMAL')
+
+
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+@pytest.mark.openchannel('v2')
+@pytest.mark.parametrize("spend", ["same_block", "next_block"])
+def test_uncommitted_open_spent(node_factory, bitcoind, spend):
+    """We forget an open whose funding is spent before the peer sent us its
+    commitment signature: we have nothing in it."""
+    opts = {'may_reconnect': True, 'dev-no-reconnect': None}
+    l1, l2 = node_factory.line_graph(2, fundchannel=False,
+                                     opts=[{**opts, 'disconnect': ['$WIRE_COMMITMENT_SIGNED']}, opts])
+    chan_amount = 100000
+    l1.fundwallet(2**24)
+    psbt = l1.rpc.fundpsbt(chan_amount, '7500perkw', 42 + 172, excess_as_change=True)['psbt']
+    init = l1.rpc.openchannel_init(l2.info['id'], chan_amount, psbt)
+    update = l1.rpc.openchannel_update(init['channel_id'], init['psbt'])
+    assert only_one(l2.rpc.listpeerchannels()['channels'])['state'] == 'DUALOPEND_OPEN_COMMIT_READY'
+
+    signed = l1.rpc.signpsbt(update['psbt'])['signed_psbt']
+    fund = bitcoind.rpc.finalizepsbt(l1.rpc.setpsbtversion(signed, 0)['psbt'])['hex']
+    commit = l1.rpc.dev_sign_last_tx(l2.info['id'])['tx']
+    addr = bitcoind.rpc.getnewaddress()
+    if spend == "same_block":
+        bitcoind.rpc.generateblock(addr, [fund, commit])
+    else:
+        bitcoind.rpc.generateblock(addr, [fund])
+        bitcoind.rpc.generateblock(addr, [commit])
+
+    l2.daemon.wait_for_log('Funding transaction spent before commitment was received')
+    sync_blockheight(bitcoind, [l2])
+    assert l2.rpc.listpeerchannels()['channels'] == []
+
+    l2.restart()
+    sync_blockheight(bitcoind, [l2])
+    assert l2.rpc.listpeerchannels()['channels'] == []

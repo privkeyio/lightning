@@ -2847,6 +2847,16 @@ static enum watch_result funding_spent(struct channel *channel,
 
 	bitcoin_txid(tx, &txid);
 
+	/* The peer never sent its commitment signature, so we never sent our
+	 * tx_signatures: we have no funds in this, and nothing to give
+	 * onchaind.  This frees the channel, and this watch with it. */
+	if (channel_state_open_uncommitted(channel->state)) {
+		channel_fail_saw_onchain(channel, REASON_ONCHAIN, tx,
+					 "Funding transaction spent before"
+					 " commitment was received");
+		return KEEP_WATCHING;
+	}
+
 	/* A candidate spent before it was locked in: whichever candidate
 	 * was spent is the one that got mined, so make it the channel's
 	 * funding (as opening_depth_cb or splice_locked would have) before
