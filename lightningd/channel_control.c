@@ -3207,6 +3207,23 @@ static struct command_result *single_splice_signed(struct command *cmd,
 	 * first: when they sign first, theirs come before splice_signed. */
 	psbt_txid(tmpctx, psbt, &txid, NULL);
 	cc->signed_txid = txid;
+
+	/* Once the splice has locked in, its inflight is gone, and channeld
+	 * would only say the channel hasn't begun a splice: say it has locked
+	 * in, with its txid. */
+	if (bitcoin_txid_eq(&txid, &channel->funding.txid)) {
+		struct json_stream *js;
+
+		js = json_stream_fail(cmd, SPLICE_MAY_BE_COMMITTED,
+				      tal_fmt(tmpctx, "Splice %s has already"
+					      " locked in: it is the channel's"
+					      " funding",
+					      fmt_bitcoin_txid(tmpctx, &txid)));
+		json_add_txid(js, "txid", &txid);
+		json_object_end(js);
+		return command_failed(cmd, js);
+	}
+
 	inflight = channel_inflight_find(channel, &txid);
 	if (inflight && inflight->i_sent_sigs)
 		return splice_signed_saved_failure(cmd, &txid,

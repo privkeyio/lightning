@@ -579,7 +579,8 @@ def test_splice_signed_while_peer_reconnects(node_factory, bitcoind, executor):
     reaches channeld, which refuses it as the reconnect resumes the splice,
     or once it has finished it: the splice needs none of the user's
     signatures, so channeld finishes it without them.  splice_signed fails
-    with 364 and the splice's txid, not 358, and the splice confirms."""
+    with 364 and the splice's txid, not 358, and the splice confirms.  Run
+    again once the splice has locked in, it says so, with the txid."""
     disconnect = ['+WIRE_TX_SIGNATURES']
     # A dual-funded open sends tx_signatures too.
     if EXPERIMENTAL_DUAL_FUND:
@@ -623,6 +624,12 @@ def test_splice_signed_while_peer_reconnects(node_factory, bitcoind, executor):
     bitcoind.generate_block(6, wait_for_mempool=txid)
     l1.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
     l2.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
+
+    # Once it has locked in, splice_signed says so, with its txid.
+    with pytest.raises(RpcError, match=r'has already locked in') as err:
+        l1.rpc.splice_signed(chan_id, psbt)
+    assert err.value.error['code'] == SPLICE_MAY_BE_COMMITTED
+    assert err.value.error['data']['txid'] == txid
 
 
 @pytest.mark.openchannel('v1')
