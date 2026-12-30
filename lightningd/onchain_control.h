@@ -11,6 +11,10 @@ enum watch_result onchaind_funding_spent(struct channel *channel,
 					 const struct bitcoin_tx *tx,
 					 u32 blockheight);
 
+/* Stop any replay in progress: call this before onchaind_funding_spent() for
+ * a spend we just saw mined. */
+void onchaind_abandon_replay(struct channel *channel);
+
 void onchaind_replay_channels(struct lightningd *ld);
 
 #endif /* LIGHTNING_LIGHTNINGD_ONCHAIN_CONTROL_H */

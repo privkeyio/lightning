@@ -545,6 +545,9 @@ void notify_invoice_payment(struct lightningd *ld UNNEEDED,
 			    const struct json_escape *label UNNEEDED,
 			    const struct bitcoin_outpoint *outpoint UNNEEDED)
 { fprintf(stderr, "notify_invoice_payment called!\n"); abort(); }
+/* Generated stub for onchaind_abandon_replay */
+void onchaind_abandon_replay(struct channel *channel UNNEEDED)
+{ fprintf(stderr, "onchaind_abandon_replay called!\n"); abort(); }
 /* Generated stub for onchaind_funding_spent */
 enum watch_result onchaind_funding_spent(struct channel *channel UNNEEDED,
 					 const struct bitcoin_tx *tx UNNEEDED,

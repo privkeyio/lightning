@@ -2890,6 +2890,9 @@ static enum watch_result funding_spent(struct channel *channel,
 	wallet_insert_funding_spend(channel->peer->ld->wallet, channel,
 				    &txid, 0, block->height);
 
+	/* A reorg can mine this again while we're still replaying the last one:
+	 * we're live now. */
+	onchaind_abandon_replay(channel);
 	return onchaind_funding_spent(channel, tx, block->height);
 }
 

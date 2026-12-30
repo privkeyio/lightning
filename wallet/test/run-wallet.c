@@ -561,6 +561,9 @@ void notify_sendpay_failure(struct lightningd *ld UNNEEDED,
 void notify_sendpay_success(struct lightningd *ld UNNEEDED,
 			    const struct wallet_payment *payment UNNEEDED)
 { fprintf(stderr, "notify_sendpay_success called!\n"); abort(); }
+/* Generated stub for onchaind_abandon_replay */
+void onchaind_abandon_replay(struct channel *channel UNNEEDED)
+{ fprintf(stderr, "onchaind_abandon_replay called!\n"); abort(); }
 /* Generated stub for onchaind_funding_spent */
 enum watch_result onchaind_funding_spent(struct channel *channel UNNEEDED,
 					 const struct bitcoin_tx *tx UNNEEDED,

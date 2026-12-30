@@ -1,4 +1,5 @@
 from fixtures import *  # noqa: F401,F403
+from bitcoin.rpc import RawProxy
 from pyln.client import RpcError, Millisatoshi
 from shutil import copyfile
 from pyln.testing.utils import SLOW_MACHINE, VALGRIND
@@ -17,6 +18,7 @@ import os
 import queue
 import pytest
 import re
+import signal
 import subprocess
 import threading
 import time
@@ -2369,6 +2371,60 @@ def test_onchaind_reorg_child_tx(node_factory, bitcoind):
     # exactly as a lightningd restart does: it must still balance.
     assert account_balance(l1, channel_id) == 0
     assert account_balance(l2, channel_id) == 0
+
+
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'must be able to invalidate blocks')
+def test_onchaind_reorg_during_replay(node_factory, bitcoind):
+    """A reorg undoes our sweep, which restarts onchaind, and while that's
+    still replaying the chain, another one undoes the commitment tx and it's
+    mined again.  We used to abort."""
+    l1, l2 = node_factory.line_graph(2, wait_for_announce=True,
+                                     opts={'may_reconnect': True,
+                                           'dev-no-reconnect': None})
+    l2.stop()
+    l1.rpc.close(l2.info['id'], 1)
+    height = bitcoind.rpc.getblockcount() + 1
+    bitcoind.generate_block(1, wait_for_mempool=1)
+    close_block = bitcoind.rpc.getblockhash(height)
+    _, txid, blocks = l1.wait_for_onchaind_tx('OUR_DELAYED_RETURN_TO_WALLET',
+                                              'OUR_UNILATERAL/DELAYED_OUTPUT_TO_US')
+    bitcoind.generate_block(blocks)
+    l1.mine_txid_or_rbf(txid)
+    sweep_height = bitcoind.rpc.getblockcount()
+    sync_blockheight(bitcoind, [l1])
+
+    # The replay starts with the block the commitment tx is in: hold that
+    # until we've stopped the new onchaind.
+    replaying = threading.Event()
+    release = threading.Event()
+
+    def slow_getblock(r):
+        if r['params'][0] == close_block:
+            replaying.set()
+            release.wait(TIMEOUT)
+        brpc = RawProxy(btc_conf_file=bitcoind.conf_file)
+        return {'result': brpc._call(r['method'], *r['params']),
+                'error': None,
+                'id': r['id']}
+
+    l1.daemon.rpcproxy.mock_rpc('getblock', slow_getblock)
+    bitcoind.simple_reorg(sweep_height)
+    assert replaying.wait(TIMEOUT)
+    pid = re.search(r'pid (\d+)', l1.daemon.wait_for_log(r'onchaind-chan#1: pid \d+, msgfd')).group(1)
+    os.kill(int(pid), signal.SIGSTOP)
+    release.set()
+
+    # The replay stops at our sweep, waiting for onchaind to handle it.
+    sync_blockheight(bitcoind, [l1])
+
+    bitcoind.simple_reorg(height)
+    assert bitcoind.rpc.getblockhash(height) != close_block
+    sync_blockheight(bitcoind, [l1])
+
+    # It's still following along.
+    bitcoind.generate_block(1, wait_for_mempool=1)
+    bitcoind.generate_block(99)
+    l1.daemon.wait_for_log('onchaind complete, forgetting peer')
 
 
 @unittest.skipIf(TEST_NETWORK != 'regtest', 'must be able to invalidate blocks')

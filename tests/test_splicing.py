@@ -3442,3 +3442,47 @@ def test_splice_close_after_commitments(node_factory, bitcoind, executor):
     assert fut.result(TIMEOUT)['type'] == 'mutual'
     assert not l1.daemon.is_in_log('tx_abort')
     assert not l2.daemon.is_in_log('tx_abort')
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+def test_splice_reorg_after_close(node_factory, bitcoind):
+    """A splice mined after a unilateral close can be reorged out and mined
+    again: we used to hit an assertion on seeing it the second time."""
+    l1, l2 = node_factory.line_graph(2, fundamount=1000000, wait_for_announce=True,
+                                     opts={'may_reconnect': True,
+                                           'dev-no-reconnect': None,
+                                           'allow_warning': True})
+    l1.fundwallet(2000000)
+    txid = l1.rpc.splicein(l1.get_channel_id(l2), "100000")['txid']
+    wait_for(lambda: only_one(l1.rpc.listpeerchannels()['channels'])['state'] == 'CHANNELD_AWAITING_SPLICE')
+
+    l1.rpc.disconnect(l2.info['id'], force=True)
+    assert l1.rpc.close(l2.info['id'], 1)['type'] == 'unilateral'
+
+    height = bitcoind.rpc.getblockcount() + 1
+    # Our commitment on the splice must be mined with it.
+    bitcoind.generate_block(1, wait_for_mempool=2)
+    assert txid in bitcoind.rpc.getblock(bitcoind.rpc.getblockhash(height))['tx']
+    sync_blockheight(bitcoind, [l1, l2])
+
+    # We only crashed if this watch was gone before the reorg.
+    for l in (l1, l2):
+        wait_for(lambda: l.daemon.is_in_log('Splice inflight event but not in AWAITING_SPLICE'))
+
+    # The splice is mined again, in a different block.
+    old_hash = bitcoind.rpc.getblockhash(height)
+    bitcoind.simple_reorg(height)
+    assert bitcoind.rpc.getblockhash(height) != old_hash
+    assert txid in bitcoind.rpc.getblock(bitcoind.rpc.getblockhash(height))['tx']
+    sync_blockheight(bitcoind, [l1, l2])
+
+    # The close still completes, and pays us our side of the splice.
+    l1.daemon.wait_for_log(' to ONCHAIN')
+    _, sweep, blocks = l1.wait_for_onchaind_tx('OUR_DELAYED_RETURN_TO_WALLET',
+                                               'OUR_UNILATERAL/DELAYED_OUTPUT_TO_US')
+    bitcoind.generate_block(blocks)
+    sweep = l1.mine_txid_or_rbf(sweep)
+    sync_blockheight(bitcoind, [l1])
+    assert [o['status'] for o in l1.rpc.listfunds()['outputs'] if o['txid'] == sweep] == ['confirmed']
