@@ -4947,3 +4947,54 @@ def test_v2_close_before_rbf_commitment(node_factory, bitcoind, executor, tmp_pa
     l1.restart()
     l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
     assert fut.result(TIMEOUT)['type'] == 'mutual'
+
+
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+@pytest.mark.openchannel('v2')
+@pytest.mark.parametrize("restart", ["never", "before_mined", "after_buried"])
+@pytest.mark.parametrize("peer_returns", [True, False])
+def test_close_without_peer_tx_sigs(node_factory, bitcoind, executor, restart, peer_returns):
+    """If the peer keeps back its tx_signatures but gets the funding mined, we
+    can close the channel."""
+    opts = {'may_reconnect': True, 'dev-no-reconnect': None, 'allow_warning': True}
+    l1, l2 = node_factory.get_nodes(2, opts=[{**opts, 'disconnect': ['$WIRE_TX_SIGNATURES']},
+                                             {**opts, 'funder-policy': 'fixed',
+                                              'funder-policy-mod': 200000,
+                                              'funder-fuzz-percent': 0,
+                                              'funder-lease-requests-only': False,
+                                              'broken_log': 'no splice_remote_funding|backtrace: '}])
+    l1.fundwallet(2**24)
+    l2.fundwallet(500000)
+    l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+    res = l1.rpc.fundchannel(l2.info['id'], 1000000)
+
+    with pytest.raises(RpcError, match='DUALOPEND_OPEN_COMMITTED'):
+        l2.rpc.close(l1.info['id'])
+
+    if restart == "before_mined":
+        l2.restart()
+    bitcoind.generate_block(1, wait_for_mempool=res['txid'])
+    sync_blockheight(bitcoind, [l1, l2])
+    # l1 says channel_ready without tx_signatures, so l2 hangs up.
+    wait_for(lambda: not any(p['connected'] for p in l1.rpc.listpeers()['peers']))
+    if restart == "after_buried":
+        # Too deep for l2 to see it again when it rescans.
+        bitcoind.generate_block(10)
+        sync_blockheight(bitcoind, [l1, l2])
+        l2.restart()
+
+    if peer_returns:
+        fut = executor.submit(l2.rpc.close, res['channel_id'])
+        l2.daemon.wait_for_log(' to CHANNELD_SHUTTING_DOWN')
+        l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+        assert fut.result(TIMEOUT)['type'] == 'mutual'
+        return
+
+    assert l2.rpc.close(l1.info['id'], 1)['type'] == 'unilateral'
+    bitcoind.generate_block(1, wait_for_mempool=1)
+    l2.daemon.wait_for_log(' to ONCHAIN')
+    _, txid, blocks = l2.wait_for_onchaind_tx('OUR_DELAYED_RETURN_TO_WALLET',
+                                              'OUR_UNILATERAL/DELAYED_OUTPUT_TO_US')
+    bitcoind.generate_block(blocks)
+    bitcoind.generate_block(1, wait_for_mempool=txid)
+    wait_for(lambda: txid in [o['txid'] for o in l2.rpc.listfunds()['outputs']])
