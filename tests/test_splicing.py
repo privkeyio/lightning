@@ -2592,6 +2592,10 @@ def test_splice_init_while_peer_sigs_missing(node_factory, bitcoind):
 
     l1.rpc.disconnect(l2.info['id'], force=True)
     l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+    # The splice is in the mempool already: mine only once both nodes have
+    # reestablished, or all six blocks can come first, and it never locks.
+    l1.daemon.wait_for_log(r'Got reestablish commit=')
+    l2.daemon.wait_for_log(r'Got reestablish commit=')
     bitcoind.generate_block(6, wait_for_mempool=txid)
     l1.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
     l2.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
@@ -2632,6 +2636,10 @@ def test_splicein_while_peer_splice_awaits_sigs(node_factory, bitcoind):
 
     l2.rpc.disconnect(l1.info['id'], force=True)
     l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+    # The splice is in the mempool already: mine only once both nodes have
+    # reestablished, or all six blocks can come first, and it never locks.
+    l1.daemon.wait_for_log(r'Got reestablish commit=')
+    l2.daemon.wait_for_log(r'Got reestablish commit=')
     bitcoind.generate_block(6, wait_for_mempool=txid)
     l1.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
     l2.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
