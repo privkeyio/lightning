@@ -304,6 +304,8 @@ static struct command_result *splice_error(struct command *cmd,
 					   struct splice_cmd *splice_cmd)
 {
 	char *str;
+	const jsmntok_t *code_tok;
+	enum jsonrpc_errcode code;
 
 	/* A splice_update (say) whose splice the next reconnect finishes
 	 * without us fails with 364 and its txid: pass that on, and leave the
@@ -316,7 +318,16 @@ static struct command_result *splice_error(struct command *cmd,
 		      error->end - error->start,
 		      buf + error->start);
 
-	return do_fail(cmd, splice_cmd, JSONRPC2_INVALID_PARAMS, take(str));
+	/* Keep a 358 (channeld refusing our stfu_channels while a splice
+	 * waits for the peer, say), so callers can tell it from a bad
+	 * parameter. */
+	code_tok = json_get_member(buf, error, "code");
+	if (!code_tok
+	    || !json_to_jsonrpc_errcode(buf, code_tok, &code)
+	    || code != SPLICE_STATE_ERROR)
+		code = JSONRPC2_INVALID_PARAMS;
+
+	return do_fail(cmd, splice_cmd, code, take(str));
 }
 
 struct splice_index_pkg {

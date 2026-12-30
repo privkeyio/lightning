@@ -720,6 +720,26 @@ static void handle_peer_announcement_signatures(struct peer *peer, const u8 *msg
  * tx_signatures, say), so refuse it now, rather than leave it waiting: once
  * splice_signed has failed at --splice-sigs-wait, another can come.
  * Anything else waits until we're done, as in master_wait_sync_reply(). */
+static bool splice_refuse_command(const u8 *msg)
+{
+	switch ((enum channeld_wire)fromwire_peektype(msg)) {
+	case WIRE_CHANNELD_STFU:
+	case WIRE_CHANNELD_SPLICE_INIT:
+	case WIRE_CHANNELD_SPLICE_UPDATE:
+	case WIRE_CHANNELD_SPLICE_SIGNED:
+		status_debug("Refusing %s while waiting for the peer",
+			     channeld_wire_name(fromwire_peektype(msg)));
+		wire_sync_write(MASTER_FD,
+				take(towire_channeld_splice_state_error(NULL,
+					"Can't take a splice command while a"
+					" splice waits for the peer (for its"
+					" tx_signatures, say)")));
+		return true;
+	default:
+		return false;
+	}
+}
+
 static void splice_master_in(struct peer *peer)
 {
 	u8 *msg = wire_sync_read(NULL, MASTER_FD);
@@ -728,24 +748,29 @@ static void splice_master_in(struct peer *peer)
 		status_failed(STATUS_FAIL_MASTER_IO,
 			      "Can't read command: %s", strerror(errno));
 
-	switch ((enum channeld_wire)fromwire_peektype(msg)) {
-	case WIRE_CHANNELD_STFU:
-	case WIRE_CHANNELD_SPLICE_INIT:
-	case WIRE_CHANNELD_SPLICE_UPDATE:
-	case WIRE_CHANNELD_SPLICE_SIGNED:
-		status_debug("Refusing %s while waiting for the peer",
-			     channeld_wire_name(fromwire_peektype(msg)));
+	if (splice_refuse_command(msg))
 		tal_free(msg);
-		wire_sync_write(MASTER_FD,
-				take(towire_channeld_splice_state_error(NULL,
-					"Can't take a splice command while a"
-					" splice waits for the peer (for its"
-					" tx_signatures, say)")));
-		return;
-	default:
-		break;
+	else
+		msg_enqueue(peer->from_master, take(msg));
+}
+
+/* A splice command can also have been queued before the wait began:
+ * master_wait_sync_reply() queues whatever lightningd sends while channeld
+ * waits for it (as when we accept the peer's splice), and the queue is only
+ * read once the splice is done.  Refuse those as well, keeping the rest of
+ * the queue in order. */
+static void splice_refuse_queued(struct peer *peer)
+{
+	size_t n = msg_queue_length(peer->from_master);
+
+	for (size_t i = 0; i < n; i++) {
+		const u8 *msg = msg_dequeue(peer->from_master);
+
+		if (splice_refuse_command(msg))
+			tal_free(msg);
+		else
+			msg_enqueue(peer->from_master, take(msg));
 	}
-	msg_enqueue(peer->from_master, take(msg));
 }
 
 /* announcement_signatures can come at any time once the funding is deep
@@ -754,6 +779,8 @@ static void splice_master_in(struct peer *peer)
  * peer_in() does, and read on. */
 static u8 *splice_peer_read(const tal_t *ctx, struct peer *peer)
 {
+	splice_refuse_queued(peer);
+
 	for (;;) {
 		fd_set rfds;
 		u8 *msg;

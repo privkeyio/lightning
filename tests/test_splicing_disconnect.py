@@ -1,5 +1,7 @@
 from fixtures import *  # noqa: F401,F403
+import os
 import pytest
+import signal
 import unittest
 import time
 from pyln.testing.utils import EXPERIMENTAL_DUAL_FUND
@@ -566,6 +568,68 @@ def test_spliceout_peer_drops_at_tx_signatures(node_factory, bitcoind, drop):
     bitcoind.generate_block(6, wait_for_mempool=txid)
     l1.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
     l2.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+def test_splice_signed_while_peer_reconnects(node_factory, bitcoind, executor):
+    """The peer signs first and drops just after its tx_signatures, then
+    reconnects but is slow to send its channel_reestablish, so splice_signed
+    reaches channeld, which refuses it as the reconnect resumes the splice,
+    or once it has finished it: the splice needs none of the user's
+    signatures, so channeld finishes it without them.  splice_signed fails
+    with 364 and the splice's txid, not 358, and the splice confirms.  Run
+    again once the splice has locked in, it says so, with the txid."""
+    disconnect = ['+WIRE_TX_SIGNATURES']
+    # A dual-funded open sends tx_signatures too.
+    if EXPERIMENTAL_DUAL_FUND:
+        disconnect = ['=WIRE_TX_SIGNATURES'] + disconnect
+    l1, l2 = node_factory.line_graph(2, fundamount=1000000, wait_for_announce=True,
+                                     opts=[{'may_reconnect': True,
+                                            'dev-no-reconnect': None},
+                                           {'may_reconnect': True,
+                                            'dev-no-reconnect': None,
+                                            'disconnect': disconnect}])
+    chan_id = l1.get_channel_id(l2)
+
+    # A splice-out needs none of l1's wallet signatures, and l2 signs first.
+    funds = l1.rpc.addpsbtoutput(100000)
+    result = l1.rpc.splice_init(chan_id, -105801, funds['psbt'])
+    result = l1.rpc.splice_update(chan_id, result['psbt'])
+    result = l1.rpc.splice_update(chan_id, result['psbt'])
+    assert result['commitments_secured'] is True
+    psbt = result['psbt']
+
+    l2.daemon.wait_for_log(r'dev_disconnect: \+WIRE_TX_SIGNATURES')
+    for n, peer in ((l1, l2), (l2, l1)):
+        wait_for(lambda: not only_one(n.rpc.listpeerchannels(peer.info['id'])['channels'])['peer_connected'])
+
+    # l2's lightningd stopped: its connectd takes the connection, but
+    # nothing sends l2's channel_reestablish.
+    os.kill(l2.daemon.proc.pid, signal.SIGSTOP)
+    try:
+        l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+        wait_for(lambda: only_one(l1.rpc.listpeerchannels(l2.info['id'])['channels']).get('owner') == 'channeld')
+        fut = executor.submit(l1.rpc.splice_signed, chan_id, psbt)
+        l1.daemon.wait_for_log(r'Sending splice_signed for splice [0-9a-f]{64} to channeld')
+    finally:
+        os.kill(l2.daemon.proc.pid, signal.SIGCONT)
+
+    with pytest.raises(RpcError, match=r'so it may still confirm') as err:
+        fut.result(TIMEOUT)
+    assert err.value.error['code'] == SPLICE_MAY_BE_COMMITTED
+    txid = err.value.error['data']['txid']
+
+    bitcoind.generate_block(6, wait_for_mempool=txid)
+    l1.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
+    l2.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
+
+    # Once it has locked in, splice_signed says so, with its txid.
+    with pytest.raises(RpcError, match=r'has already locked in') as err:
+        l1.rpc.splice_signed(chan_id, psbt)
+    assert err.value.error['code'] == SPLICE_MAY_BE_COMMITTED
+    assert err.value.error['data']['txid'] == txid
 
 
 @pytest.mark.openchannel('v1')

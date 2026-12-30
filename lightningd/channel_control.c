@@ -467,12 +467,48 @@ static void handle_splice_state_error(struct lightningd *ld,
 	}
 
 	cc = splice_command_for_chan(ld, channel);
-	if (cc)
-		was_pending(command_fail(cc->cmd, SPLICE_STATE_ERROR,
-					 "%s", error_msg));
-	else
+	if (!cc) {
 		log_peer_unusual(ld->log, &channel->peer->id,
 				 "Splice state error: %s", error_msg);
+		return;
+	}
+
+	/* channeld can refuse a splice_signed whose splice still confirms: one
+	 * that came during a reconnect, which resumes the splice without it.
+	 * If our signatures for it have gone out, or it needs no more of them
+	 * (so the reconnect finishes it), say so, with its txid, rather than
+	 * let the caller take it for failed and splice again. */
+	if (cc->signing) {
+		const struct channel_inflight *inflight;
+
+		inflight = channel_inflight_find(channel, &cc->signed_txid);
+		if (inflight && inflight->i_sent_sigs) {
+			was_pending(splice_signed_saved_failure(cc->cmd,
+								&cc->signed_txid,
+								error_msg, NULL,
+								inflight->remote_tx_sigs
+								? inflight->funding_psbt
+								: NULL));
+			return;
+		}
+		if (inflight && inflight == splice_finishes_alone(channel)) {
+			was_pending(splice_may_confirm_failure(cc->cmd,
+							       &cc->signed_txid,
+							       error_msg,
+							       tal_fmt(tmpctx, "splice"
+								       " %s needs no"
+								       " more of our"
+								       " signatures and"
+								       " the reconnect"
+								       " finishes it",
+								       fmt_bitcoin_txid(tmpctx,
+											&cc->signed_txid)),
+							       NULL, NULL));
+			return;
+		}
+	}
+
+	was_pending(command_fail(cc->cmd, SPLICE_STATE_ERROR, "%s", error_msg));
 }
 
 static void handle_splice_feerate_error(struct lightningd *ld,
@@ -3173,6 +3209,23 @@ static struct command_result *single_splice_signed(struct command *cmd,
 	 * first: when they sign first, theirs come before splice_signed. */
 	psbt_txid(tmpctx, psbt, &txid, NULL);
 	cc->signed_txid = txid;
+
+	/* Once the splice has locked in, its inflight is gone, and channeld
+	 * would only say the channel hasn't begun a splice: say it has locked
+	 * in, with its txid. */
+	if (bitcoin_txid_eq(&txid, &channel->funding.txid)) {
+		struct json_stream *js;
+
+		js = json_stream_fail(cmd, SPLICE_MAY_BE_COMMITTED,
+				      tal_fmt(tmpctx, "Splice %s has already"
+					      " locked in: it is the channel's"
+					      " funding",
+					      fmt_bitcoin_txid(tmpctx, &txid)));
+		json_add_txid(js, "txid", &txid);
+		json_object_end(js);
+		return command_failed(cmd, js);
+	}
+
 	inflight = channel_inflight_find(channel, &txid);
 	if (inflight && inflight->i_sent_sigs)
 		return splice_signed_saved_failure(cmd, &txid,
@@ -3218,6 +3271,8 @@ static struct command_result *single_splice_signed(struct command *cmd,
 	channel->funding_psbt = clone_psbt(channel, psbt);
 	wallet_channel_save(cmd->ld->wallet, channel);
 
+	log_debug(channel->log, "Sending splice_signed for splice %s to channeld",
+		  fmt_bitcoin_txid(tmpctx, &txid));
 	msg = towire_channeld_splice_signed(tmpctx, psbt, sign_first);
 	subd_send_msg(channel->owner, take(msg));
 	if (success)
@@ -3362,6 +3417,7 @@ static struct command_result *json_stfu_channels(struct command *cmd,
 		cc->sigs_timer = NULL;
 		cc->claims_new = false;
 
+		log_debug(channel->log, "Asking channeld for quiescence");
 		subd_send_msg(channel->owner, take(towire_channeld_stfu(NULL)));
 	}
 

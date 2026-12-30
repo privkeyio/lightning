@@ -2587,11 +2587,16 @@ def test_splice_init_while_peer_sigs_missing(node_factory, bitcoind):
     # So do splicein and spliceout, which start with stfu_channels.
     for cmd in (l1.rpc.splicein, l1.rpc.spliceout):
         with pytest.raises(RpcError, match=r"take a splice command while a"
-                           r" splice waits for the peer"):
+                           r" splice waits for the peer") as err:
             cmd(chan_id, "100000")
+        assert err.value.error['code'] == 358
 
     l1.rpc.disconnect(l2.info['id'], force=True)
     l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+    # The splice is in the mempool already: mine only once both nodes have
+    # reestablished, or all six blocks can come first, and it never locks.
+    l1.daemon.wait_for_log(r'Got reestablish commit=')
+    l2.daemon.wait_for_log(r'Got reestablish commit=')
     bitcoind.generate_block(6, wait_for_mempool=txid)
     l1.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
     l2.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
@@ -2627,11 +2632,77 @@ def test_splicein_while_peer_splice_awaits_sigs(node_factory, bitcoind):
     with pytest.raises(RpcError, match=r"take a splice command while a"
                        r" splice waits for the peer") as err:
         l1.rpc.splicein(chan_id, "100000")
-    assert err.value.error['code'] != 364
+    assert err.value.error['code'] == 358
     assert 'txid' not in (err.value.error.get('data') or {})
 
     l2.rpc.disconnect(l1.info['id'], force=True)
     l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+    # The splice is in the mempool already: mine only once both nodes have
+    # reestablished, or all six blocks can come first, and it never locks.
+    l1.daemon.wait_for_log(r'Got reestablish commit=')
+    l2.daemon.wait_for_log(r'Got reestablish commit=')
+    bitcoind.generate_block(6, wait_for_mempool=txid)
+    l1.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
+    l2.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+def test_splicein_during_peer_splice_negotiation(node_factory, bitcoind, executor):
+    """We run splicein while the peer is still negotiating its own splice,
+    so channeld only reads our stfu once that splice waits for lightningd,
+    which queues it, and then waits for the peer's tx_signatures, which
+    never come.  splicein fails at once with 358 rather than wait for them,
+    and so does a second, rather than find the first in progress (355).  The
+    reconnect gets the peer's signatures, and its splice confirms."""
+    disconnect = ['$WIRE_TX_SIGNATURES']
+    # A dual-funded open sends tx_signatures too.
+    if EXPERIMENTAL_DUAL_FUND:
+        disconnect = ['=WIRE_TX_SIGNATURES'] + disconnect
+    l1, l2 = node_factory.line_graph(2, fundamount=1000000, wait_for_announce=True,
+                                     opts=[{'may_reconnect': True,
+                                            'allow_warning': True},
+                                           {'disconnect': disconnect,
+                                            'may_reconnect': True,
+                                            'allow_warning': True}])
+    chan_id = l1.get_channel_id(l2)
+
+    # l2 adds more, so l1 signs first and waits for l2's signatures.
+    l2.fundwallet(10**6)
+    sync_blockheight(bitcoind, [l1, l2])
+    funds = l2.rpc.fundpsbt("109000sat", 0, 0, excess_as_change=True)
+    result = l2.rpc.splice_init(chan_id, 100000, funds['psbt'])
+
+    # l1's channeld is reading only from l2 now, so the stfu waits.
+    fut = executor.submit(l1.rpc.splicein, chan_id, "100000")
+    l1.daemon.wait_for_log(r'Asking channeld for quiescence')
+
+    result = l2.rpc.splice_update(chan_id, result['psbt'])
+    result = l2.rpc.splice_update(chan_id, result['psbt'])
+    assert result['commitments_secured'] is True
+    l1.daemon.wait_for_logs([r'Nope, got \d+ instead',
+                             r'Splice: Awaiting signature message',
+                             r'Refusing WIRE_CHANNELD_STFU while waiting for the peer'])
+    with pytest.raises(RpcError, match=r"take a splice command while a"
+                       r" splice waits for the peer") as err:
+        fut.result(TIMEOUT)
+    assert err.value.error['code'] == 358
+    with pytest.raises(RpcError, match=r"take a splice command while a"
+                       r" splice waits for the peer") as err:
+        l1.rpc.splicein(chan_id, "100000")
+    assert err.value.error['code'] == 358
+
+    result = l2.rpc.signpsbt(result['psbt'])
+    txid = l2.rpc.splice_signed(chan_id, result['signed_psbt'])['txid']
+    l2.daemon.wait_for_log(r'dev_disconnect: \$WIRE_TX_SIGNATURES')
+
+    l2.rpc.disconnect(l1.info['id'], force=True)
+    l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+    # The splice is in the mempool already: mine only once both nodes have
+    # reestablished, or all six blocks can come first, and it never locks.
+    l1.daemon.wait_for_log(r'Got reestablish commit=')
+    l2.daemon.wait_for_log(r'Got reestablish commit=')
     bitcoind.generate_block(6, wait_for_mempool=txid)
     l1.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
     l2.daemon.wait_for_log(r'CHANNELD_AWAITING_SPLICE to CHANNELD_NORMAL')
