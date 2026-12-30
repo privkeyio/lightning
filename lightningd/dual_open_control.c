@@ -1989,6 +1989,21 @@ static void send_funding_tx(struct channel *channel,
 			   sendfunding_done, cs);
 }
 
+static void sigs_exchanged(struct channel *channel)
+{
+	/* We've started closing: carry on with that. */
+	if (channel->state == CHANNELD_SHUTTING_DOWN)
+		return;
+
+	assert(channel->state == DUALOPEND_OPEN_COMMITTED
+	       /* We might be reconnecting */
+	       || channel->state == DUALOPEND_AWAITING_LOCKIN);
+	channel_set_state(channel, channel->state,
+			  DUALOPEND_AWAITING_LOCKIN,
+			  REASON_UNKNOWN,
+			  "Sigs exchanged, waiting for lock-in");
+}
+
 static void handle_peer_tx_sigs_sent(struct subd *dualopend,
 				     const int *fds,
 				     const u8 *msg)
@@ -2069,14 +2084,7 @@ static void handle_peer_tx_sigs_sent(struct subd *dualopend,
 		wallet_inflight_save(dualopend->ld->wallet, inflight);
 		send_funding_tx(channel, take(wtx));
 
-		/* Must be in an "init" state */
-		assert(channel->state == DUALOPEND_OPEN_COMMITTED
-		       || channel->state == DUALOPEND_AWAITING_LOCKIN);
-
-		channel_set_state(channel, channel->state,
-				  DUALOPEND_AWAITING_LOCKIN,
-				  REASON_UNKNOWN,
-				  "Sigs exchanged, waiting for lock-in");
+		sigs_exchanged(channel);
 
 		/* Mimic the old behavior, notify a channel has been opened,
 		 * for the accepter side */
@@ -2476,13 +2484,7 @@ static void handle_peer_tx_sigs_msg(struct subd *dualopend,
 		}
 		send_funding_tx(channel, take(wtx));
 
-		assert(channel->state == DUALOPEND_OPEN_COMMITTED
-		       /* We might be reconnecting */
-		       || channel->state == DUALOPEND_AWAITING_LOCKIN);
-		channel_set_state(channel, channel->state,
-				  DUALOPEND_AWAITING_LOCKIN,
-				  REASON_UNKNOWN,
-				  "Sigs exchanged, waiting for lock-in");
+		sigs_exchanged(channel);
 
 		/* Mimic the old behavior, notify a channel has been opened,
 		 * for the accepter side */
@@ -3899,6 +3901,15 @@ static void handle_commit_ready(struct subd *dualopend,
 		}
 	}
 
+	/* We can start closing while the peer negotiates an RBF. */
+	if (channel->state != DUALOPEND_OPEN_INIT
+	    && channel->state != DUALOPEND_AWAITING_LOCKIN) {
+		channel_disconnect(channel, LOG_INFORM, true,
+				   tal_fmt(tmpctx, "RBF attempt completed in state %s",
+					   channel_state_name(channel)));
+		return;
+	}
+
 	/* We need to update the channel reserve on the config.  Not once
 	 * we're promoted: the reserve then belongs to the mined candidate. */
 	if (!channel->scid)
@@ -4049,7 +4060,7 @@ static void handle_commit_received(struct subd *dualopend,
 					       &remote_commit_sig);
 
 	/* FIXME: handle RBF pbases */
-	if (pbase && channel->state != DUALOPEND_AWAITING_LOCKIN) {
+	if (pbase && channel->state == DUALOPEND_OPEN_COMMITTED) {
 		wallet_penalty_base_add(ld->wallet,
 					channel->dbid,
 					pbase);
