@@ -376,6 +376,11 @@ static void closed_inflight_splice_found(struct lightningd *ld,
 	if (bitcoin_outpoint_eq(&channel->funding, &inflight->funding->outpoint))
 		return;
 
+	/* The peer never sent us a commitment for this dual-funding candidate,
+	 * so there's nothing to send. */
+	if (!inflight->last_tx)
+		return;
+
 	/* This is now the main tx.  It only moved the funds to a new
 	 * funding output, so unlike a commitment it closed nothing:
 	 * publish ours on it. */
@@ -2868,8 +2873,9 @@ static enum watch_result funding_spent(struct channel *channel,
 	take_over_inflight_spend_watch(channel, &spent);
 	if (!bitcoin_outpoint_eq(&spent, &channel->funding)) {
 		list_for_each(&channel->inflights, inflight, list) {
-			if (!bitcoin_outpoint_eq(&spent,
-						 &inflight->funding->outpoint))
+			if (!inflight->last_tx
+			    || !bitcoin_outpoint_eq(&spent,
+						    &inflight->funding->outpoint))
 				continue;
 			/* No scid yet: this is a dual-funding candidate. */
 			if (channel->scid)

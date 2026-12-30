@@ -4795,3 +4795,48 @@ def test_restart_peer_withholds_tx_sigs(node_factory, bitcoind, restart, resume)
     bitcoind.generate_block(1, wait_for_mempool=1)
     l2.daemon.wait_for_log(' to ONCHAIN')
     wait_for(lambda: Millisatoshi(200000000) in [o['amount_msat'] for o in l2.rpc.listfunds()['outputs']])
+
+
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+@unittest.skipIf(os.getenv('TEST_DB_PROVIDER', 'sqlite3') != 'sqlite3', "sqlite3-specific DB manip")
+@pytest.mark.openchannel('v2')
+def test_rbf_candidate_without_commitment_confirms(node_factory, bitcoind):
+    """The peer can disconnect before it sends our commitment for a
+    dual-funding attempt: we can't close that one, but mustn't crash if it's
+    mined in place of the mutual close."""
+    l1, l2 = node_factory.get_nodes(2)
+    l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+    chan_amount = 100000
+    l1.fundwallet(2**24)
+
+    res = l1.rpc.fundchannel(l2.info['id'], chan_amount)
+    chan_id = res['channel_id']
+    vin = only_one(bitcoind.rpc.decoderawtransaction(res['tx'])['vin'])
+    l1.daemon.wait_for_log(' to DUALOPEND_AWAITING_LOCKIN')
+
+    initpsbt = l1.rpc.utxopsbt(chan_amount, find_next_feerate(l1, l2), 42 + 172,
+                               ["{}:{}".format(vin['txid'], vin['vout'])],
+                               reservedok=True, excess_as_change=True)['psbt']
+    bump = l1.rpc.openchannel_bump(chan_id, chan_amount, initpsbt)
+    update = l1.rpc.openchannel_update(chan_id, bump['psbt'])
+    assert update['commitments_secured']
+    l1.rpc.openchannel_signed(chan_id, l1.rpc.signpsbt(update['psbt'])['signed_psbt'])
+    wait_for(lambda: len(only_one(l1.rpc.listpeerchannels()['channels'])['inflight']) == 2)
+
+    l1.rpc.close(chan_id)
+    wait_for(lambda: only_one(l2.rpc.listpeerchannels()['channels'])['state'] == 'CLOSINGD_COMPLETE')
+
+    # Simulate it on l2, which put no funds in.
+    l2.stop()
+    l2.db_manip("UPDATE channel_funding_inflights SET last_tx=NULL, last_sig=NULL"
+                " WHERE funding_feerate=(SELECT MIN(funding_feerate) FROM channel_funding_inflights)")
+    l2.start()
+    bitcoind.rpc.generateblock(bitcoind.rpc.getnewaddress(), [res['tx']])
+    l1.daemon.wait_for_log('Inflight tx confirmed after mutual close')
+    sync_blockheight(bitcoind, [l2])
+
+    # l1 closes it with its commitment.
+    l1.daemon.wait_for_log('Broadcasting txid')
+    bitcoind.generate_block(1, wait_for_mempool=1)
+    sync_blockheight(bitcoind, [l2])
+    assert only_one(l2.rpc.listpeerchannels()['channels'])['channel_id'] == chan_id
