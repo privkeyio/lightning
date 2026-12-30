@@ -3261,9 +3261,16 @@ static void setup_peer(struct peer *peer)
 	list_for_each(&peer->channels, channel, list) {
 		switch (channel->state) {
 		case DUALOPEND_OPEN_INIT:
+			/* Nothing to watch */
+			continue;
+
+		/* The peer may already have all it needs to broadcast the
+		 * funding, and close on it. */
 		case DUALOPEND_OPEN_COMMIT_READY:
 		case DUALOPEND_OPEN_COMMITTED:
-			/* Nothing to watch */
+			list_for_each(&channel->inflights, inflight, list)
+				watch_opening_inflight(ld, inflight);
+			channel_watch_inflight_outs(ld, channel);
 			continue;
 
 		/* Normal cases where we watch funding */

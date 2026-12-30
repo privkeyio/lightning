@@ -1061,6 +1061,13 @@ static enum watch_result opening_depth_cb(struct lightningd *ld,
 {
 	struct channel *channel = inflight->channel;
 
+	/* The peer hasn't sent all its signatures yet, but it still can.
+	 * We can't lock in until then: once it sees our channel_ready it
+	 * needn't send its tx_signatures again. */
+	if (channel->state == DUALOPEND_OPEN_COMMIT_READY
+	    || channel->state == DUALOPEND_OPEN_COMMITTED)
+		return KEEP_WATCHING;
+
 	/* Usually, we're here because we're awaiting a lockin, but
 	 * we could also mutual shutdown */
 	if (channel->state != DUALOPEND_AWAITING_LOCKIN)

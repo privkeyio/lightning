@@ -4719,7 +4719,7 @@ def test_restart_uncommitted_rbf(node_factory, bitcoind, resume):
 
 @unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
 @pytest.mark.openchannel('v2')
-@pytest.mark.parametrize("spend", ["same_block", "next_block"])
+@pytest.mark.parametrize("spend", ["same_block", "next_block", "restart"])
 def test_uncommitted_open_spent(node_factory, bitcoind, spend):
     """We forget an open whose funding is spent before the peer sent us its
     commitment signature: we have nothing in it."""
@@ -4736,6 +4736,8 @@ def test_uncommitted_open_spent(node_factory, bitcoind, spend):
     signed = l1.rpc.signpsbt(update['psbt'])['signed_psbt']
     fund = bitcoind.rpc.finalizepsbt(l1.rpc.setpsbtversion(signed, 0)['psbt'])['hex']
     commit = l1.rpc.dev_sign_last_tx(l2.info['id'])['tx']
+    if spend == "restart":
+        l2.restart()
     addr = bitcoind.rpc.getnewaddress()
     if spend == "same_block":
         bitcoind.rpc.generateblock(addr, [fund, commit])
@@ -4750,3 +4752,46 @@ def test_uncommitted_open_spent(node_factory, bitcoind, spend):
     l2.restart()
     sync_blockheight(bitcoind, [l2])
     assert l2.rpc.listpeerchannels()['channels'] == []
+
+
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+@pytest.mark.openchannel('v2')
+@pytest.mark.parametrize("restart", [True, False])
+@pytest.mark.parametrize("resume", [True, False])
+def test_restart_peer_withholds_tx_sigs(node_factory, bitcoind, restart, resume):
+    """Once we've sent our tx_signatures, the peer can get the funding mined
+    without sending us its own: we need to see it, and any close."""
+    opts = {'may_reconnect': True, 'dev-no-reconnect': None, 'allow_warning': True}
+    l1, l2 = node_factory.get_nodes(2, opts=[{**opts, 'disconnect': ['$WIRE_TX_SIGNATURES']},
+                                             {**opts, 'funder-policy': 'fixed',
+                                              'funder-policy-mod': 200000,
+                                              'funder-fuzz-percent': 0,
+                                              'funder-lease-requests-only': False}])
+    l1.fundwallet(2**24)
+    l2.fundwallet(500000)
+    l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+    res = l1.rpc.fundchannel(l2.info['id'], 1000000)
+    chan = only_one(l2.rpc.listpeerchannels()['channels'])
+    assert chan['state'] == 'DUALOPEND_OPEN_COMMITTED'
+    assert chan['to_us_msat'] == 200000000
+
+    if restart:
+        l2.restart()
+    bitcoind.generate_block(1, wait_for_mempool=res['txid'])
+    sync_blockheight(bitcoind, [l1, l2])
+    assert only_one(l2.rpc.listpeerchannels()['channels'])['state'] == 'DUALOPEND_OPEN_COMMITTED'
+
+    if resume:
+        # l1 says channel_ready without tx_signatures, so l2 hangs up.
+        wait_for(lambda: only_one(l1.rpc.listpeers()['peers'])['connected'] is False)
+        l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+        l2.daemon.wait_for_log(' to DUALOPEND_AWAITING_LOCKIN')
+        bitcoind.generate_block(1)
+        for n in (l1, l2):
+            wait_for(lambda: only_one(n.rpc.listpeerchannels()['channels'])['state'] == 'CHANNELD_NORMAL')
+        return
+
+    bitcoind.rpc.sendrawtransaction(l1.rpc.dev_sign_last_tx(l2.info['id'])['tx'])
+    bitcoind.generate_block(1, wait_for_mempool=1)
+    l2.daemon.wait_for_log(' to ONCHAIN')
+    wait_for(lambda: Millisatoshi(200000000) in [o['amount_msat'] for o in l2.rpc.listfunds()['outputs']])
