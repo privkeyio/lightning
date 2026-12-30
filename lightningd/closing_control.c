@@ -407,6 +407,13 @@ static void peer_received_closing_signature(struct channel *channel,
 	}
 	tx->chainparams = chainparams;
 
+	/* Older versions let a dual-funding peer close before we had one. */
+	if (!channel->last_tx) {
+		channel_internal_error(channel,
+				       "Closing without a commitment");
+		return;
+	}
+
 	const char *err = close_tx_check(tmpctx, channel, tx);
 	if (err) {
 		channel_internal_error(channel,
@@ -985,6 +992,15 @@ static struct command_result *json_close(struct command *cmd,
 	 * (if already shutting down or sigexchange, just keep
 	 * waiting) */
 	switch (channel->state) {
+		case DUALOPEND_OPEN_COMMITTED:
+			/* The peer might never send its tx_signatures, but
+			 * we can close once the funding is mined. */
+			if (!wallet_transaction_height(cmd->ld->wallet,
+						       &channel->funding.txid))
+				return command_fail(cmd, LIGHTNINGD,
+						    "Channel is in state %s",
+						    channel_state_name(channel));
+			/* fallthrough */
 		case CHANNELD_NORMAL:
 		case CHANNELD_AWAITING_SPLICE:
 		case CHANNELD_AWAITING_LOCKIN:
@@ -1017,7 +1033,6 @@ static struct command_result *json_close(struct command *cmd,
 
 		case DUALOPEND_OPEN_INIT:
 		case DUALOPEND_OPEN_COMMIT_READY:
-		case DUALOPEND_OPEN_COMMITTED:
 		case CLOSINGD_COMPLETE:
 		case AWAITING_UNILATERAL:
 		case FUNDING_SPEND_SEEN:

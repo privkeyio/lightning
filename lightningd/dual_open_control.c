@@ -1061,10 +1061,22 @@ static enum watch_result opening_depth_cb(struct lightningd *ld,
 {
 	struct channel *channel = inflight->channel;
 
+	/* The peer hasn't sent all its signatures yet, but it still can.
+	 * We can't lock in until then: once it sees our channel_ready it
+	 * needn't send its tx_signatures again. */
+	if (channel->state == DUALOPEND_OPEN_COMMIT_READY
+	    || channel->state == DUALOPEND_OPEN_COMMITTED)
+		return KEEP_WATCHING;
+
 	/* Usually, we're here because we're awaiting a lockin, but
 	 * we could also mutual shutdown */
 	if (channel->state != DUALOPEND_AWAITING_LOCKIN)
 		return DELETE_WATCH;
+
+	/* We can't open on an RBF attempt until the peer sends its commitment
+	 * signature, which it can still do. */
+	if (!inflight->last_tx)
+		return KEEP_WATCHING;
 
 	/*~ Now we commit the channel to *this* candidate.  Both halves have to
 	 * move together: the scid says "we're confirmed", channel->funding says
@@ -1717,6 +1729,24 @@ wallet_commit_channel(struct lightningd *ld,
 	return inflight;
 }
 
+static void refuse_shutdown(struct channel *channel, const char *why)
+{
+	struct lightningd *ld = channel->peer->ld;
+	u8 *warning = towire_warningfmt(tmpctx, &channel->cid, "%s", why);
+
+	/* Get connectd to send warning, and kill subd. */
+	subd_send_msg(ld->connectd,
+		      take(towire_connectd_peer_send_msg(NULL,
+							 &channel->peer->id,
+							 channel->peer->connectd_counter,
+							 warning)));
+	subd_send_msg(ld->connectd,
+		      take(towire_connectd_disconnect_peer(NULL,
+							   &channel->peer->id,
+							   channel->peer->connectd_counter)));
+	channel_disconnect(channel, LOG_INFORM, true, why);
+}
+
 static void handle_peer_wants_to_close(struct subd *dualopend,
 				       const u8 *msg)
 {
@@ -1746,6 +1776,12 @@ static void handle_peer_wants_to_close(struct subd *dualopend,
 		return;
 	}
 
+	/* There's nothing to close until they've sent commitment_signed. */
+	if (!channel->last_tx) {
+		refuse_shutdown(channel, "shutdown before commitment_signed");
+		return;
+	}
+
 	if (!fromwire_dualopend_got_shutdown(channel, msg, &scriptpubkey)) {
 		channel_internal_error(channel,
 				       "Bad DUALOPEND_GOT_SHUTDOWN: %s",
@@ -1765,23 +1801,9 @@ static void handle_peer_wants_to_close(struct subd *dualopend,
 	 *    - SHOULD send a `warning`
 	 */
 	if (!valid_shutdown_scriptpubkey(scriptpubkey, anysegwit, !anchors, false)) {
-		u8 *warning = towire_warningfmt(NULL,
-						&channel->cid,
-						"Bad shutdown scriptpubkey %s",
-						tal_hex(tmpctx, scriptpubkey));
-
-		/* Get connectd to send warning, and kill subd. */
-		subd_send_msg(ld->connectd,
-			      take(towire_connectd_peer_send_msg(NULL,
-								 &channel->peer->id,
-								 channel->peer->connectd_counter,
-								 warning)));
-		subd_send_msg(ld->connectd,
-			      take(towire_connectd_disconnect_peer(NULL,
-								&channel->peer->id,
-								channel->peer->connectd_counter)));
-		channel_fail_transient(channel, true, "Bad shutdown scriptpubkey %s",
-				       tal_hex(tmpctx, scriptpubkey));
+		refuse_shutdown(channel,
+				tal_fmt(tmpctx, "Bad shutdown scriptpubkey %s",
+					tal_hex(tmpctx, scriptpubkey)));
 		return;
 	}
 
@@ -1967,6 +1989,21 @@ static void send_funding_tx(struct channel *channel,
 			   sendfunding_done, cs);
 }
 
+static void sigs_exchanged(struct channel *channel)
+{
+	/* We've started closing: carry on with that. */
+	if (channel->state == CHANNELD_SHUTTING_DOWN)
+		return;
+
+	assert(channel->state == DUALOPEND_OPEN_COMMITTED
+	       /* We might be reconnecting */
+	       || channel->state == DUALOPEND_AWAITING_LOCKIN);
+	channel_set_state(channel, channel->state,
+			  DUALOPEND_AWAITING_LOCKIN,
+			  REASON_UNKNOWN,
+			  "Sigs exchanged, waiting for lock-in");
+}
+
 static void handle_peer_tx_sigs_sent(struct subd *dualopend,
 				     const int *fds,
 				     const u8 *msg)
@@ -2047,14 +2084,7 @@ static void handle_peer_tx_sigs_sent(struct subd *dualopend,
 		wallet_inflight_save(dualopend->ld->wallet, inflight);
 		send_funding_tx(channel, take(wtx));
 
-		/* Must be in an "init" state */
-		assert(channel->state == DUALOPEND_OPEN_COMMITTED
-		       || channel->state == DUALOPEND_AWAITING_LOCKIN);
-
-		channel_set_state(channel, channel->state,
-				  DUALOPEND_AWAITING_LOCKIN,
-				  REASON_UNKNOWN,
-				  "Sigs exchanged, waiting for lock-in");
+		sigs_exchanged(channel);
 
 		/* Mimic the old behavior, notify a channel has been opened,
 		 * for the accepter side */
@@ -2454,13 +2484,7 @@ static void handle_peer_tx_sigs_msg(struct subd *dualopend,
 		}
 		send_funding_tx(channel, take(wtx));
 
-		assert(channel->state == DUALOPEND_OPEN_COMMITTED
-		       /* We might be reconnecting */
-		       || channel->state == DUALOPEND_AWAITING_LOCKIN);
-		channel_set_state(channel, channel->state,
-				  DUALOPEND_AWAITING_LOCKIN,
-				  REASON_UNKNOWN,
-				  "Sigs exchanged, waiting for lock-in");
+		sigs_exchanged(channel);
 
 		/* Mimic the old behavior, notify a channel has been opened,
 		 * for the accepter side */
@@ -3877,6 +3901,15 @@ static void handle_commit_ready(struct subd *dualopend,
 		}
 	}
 
+	/* We can start closing while the peer negotiates an RBF. */
+	if (channel->state != DUALOPEND_OPEN_INIT
+	    && channel->state != DUALOPEND_AWAITING_LOCKIN) {
+		channel_disconnect(channel, LOG_INFORM, true,
+				   tal_fmt(tmpctx, "RBF attempt completed in state %s",
+					   channel_state_name(channel)));
+		return;
+	}
+
 	/* We need to update the channel reserve on the config.  Not once
 	 * we're promoted: the reserve then belongs to the mined candidate. */
 	if (!channel->scid)
@@ -4027,7 +4060,7 @@ static void handle_commit_received(struct subd *dualopend,
 					       &remote_commit_sig);
 
 	/* FIXME: handle RBF pbases */
-	if (pbase && channel->state != DUALOPEND_AWAITING_LOCKIN) {
+	if (pbase && channel->state == DUALOPEND_OPEN_COMMITTED) {
 		wallet_penalty_base_add(ld->wallet,
 					channel->dbid,
 					pbase);

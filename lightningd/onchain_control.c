@@ -2095,10 +2095,11 @@ enum watch_result onchaind_funding_spent(struct channel *channel,
 
 	/* This could be a mutual close, but it doesn't matter.
 	 * We don't need this for stub channels as well */
-	if (!channel->scid || !is_stub_scid(*channel->scid))
+	if (channel->last_tx
+	    && (!channel->scid || !is_stub_scid(*channel->scid)))
 		bitcoin_txid(channel->last_tx, &our_last_txid);
 	else
-	/* Dummy txid for stub channel to make valgrind happy. */
+	/* Dummy txid if we have none, to make valgrind happy. */
 		bitcoin_txid_from_hex("80cea306607b708a03a1854520729d"
 				"a884e4317b7b51f3d4a622f88176f5e034",
 				64,

@@ -376,6 +376,11 @@ static void closed_inflight_splice_found(struct lightningd *ld,
 	if (bitcoin_outpoint_eq(&channel->funding, &inflight->funding->outpoint))
 		return;
 
+	/* The peer never sent us a commitment for this dual-funding candidate,
+	 * so there's nothing to send. */
+	if (!inflight->last_tx)
+		return;
+
 	/* This is now the main tx.  It only moved the funds to a new
 	 * funding output, so unlike a commitment it closed nothing:
 	 * publish ours on it. */
@@ -2847,6 +2852,16 @@ static enum watch_result funding_spent(struct channel *channel,
 
 	bitcoin_txid(tx, &txid);
 
+	/* The peer never sent its commitment signature, so we never sent our
+	 * tx_signatures: we have no funds in this, and nothing to give
+	 * onchaind.  This frees the channel, and this watch with it. */
+	if (channel_state_open_uncommitted(channel->state)) {
+		channel_fail_saw_onchain(channel, REASON_ONCHAIN, tx,
+					 "Funding transaction spent before"
+					 " commitment was received");
+		return KEEP_WATCHING;
+	}
+
 	/* A candidate spent before it was locked in: whichever candidate
 	 * was spent is the one that got mined, so make it the channel's
 	 * funding (as opening_depth_cb or splice_locked would have) before
@@ -2858,8 +2873,9 @@ static enum watch_result funding_spent(struct channel *channel,
 	take_over_inflight_spend_watch(channel, &spent);
 	if (!bitcoin_outpoint_eq(&spent, &channel->funding)) {
 		list_for_each(&channel->inflights, inflight, list) {
-			if (!bitcoin_outpoint_eq(&spent,
-						 &inflight->funding->outpoint))
+			if (!inflight->last_tx
+			    || !bitcoin_outpoint_eq(&spent,
+						    &inflight->funding->outpoint))
 				continue;
 			/* No scid yet: this is a dual-funding candidate. */
 			if (channel->scid)
@@ -3251,9 +3267,16 @@ static void setup_peer(struct peer *peer)
 	list_for_each(&peer->channels, channel, list) {
 		switch (channel->state) {
 		case DUALOPEND_OPEN_INIT:
+			/* Nothing to watch */
+			continue;
+
+		/* The peer may already have all it needs to broadcast the
+		 * funding, and close on it. */
 		case DUALOPEND_OPEN_COMMIT_READY:
 		case DUALOPEND_OPEN_COMMITTED:
-			/* Nothing to watch */
+			list_for_each(&channel->inflights, inflight, list)
+				watch_opening_inflight(ld, inflight);
+			channel_watch_inflight_outs(ld, channel);
 			continue;
 
 		/* Normal cases where we watch funding */
