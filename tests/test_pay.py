@@ -7685,12 +7685,12 @@ def test_crossing_htlcs_leave_opener_short(node_factory):
     down to its limit: we must accept that, or reconnecting never recovers."""
     feerates = (7500, 7500, 7500, 7500)
     l1, l2 = node_factory.line_graph(2, fundamount=10**6, wait_for_announce=True,
-                                     opts=[{'may_reconnect': True, 'commit-time': 2000, 'feerates': feerates},
+                                     opts=[{'may_reconnect': True, 'dev-disable-commit-after': 2, 'feerates': feerates},
                                            {'may_reconnect': True, 'commit-time': 10, 'feerates': feerates}])
     l1.rpc.pay(l2.rpc.invoice(300000000, 'push', 'push')['bolt11'])
     wait_for(lambda: all(only_one(n.rpc.listpeerchannels()['channels'])['htlcs'] == [] for n in (l1, l2)))
-    # Let l1's commit timer expire, so one commitment covers both sides' HTLCs.
-    time.sleep(3)
+    # That was l1's two commitments: it sends no more until we re-enable them,
+    # so the next one covers both sides' HTLCs.
     scid = first_scid(l1, l2)
 
     def send(src, dst, amt, label):
@@ -7709,6 +7709,9 @@ def test_crossing_htlcs_leave_opener_short(node_factory):
         small = [send(l2, l1, 1000000, 'small{}'.format(i)) for i in range(20)]
     finally:
         os.kill(connectd, signal.SIGCONT)
+
+    wait_for(lambda: [h['state'] for h in only_one(l2.rpc.listpeerchannels()['channels'])['htlcs']] == ['RCVD_ADD_REVOCATION'] * 20)
+    l1.rpc.dev_reenable_commit(l2.info['id'])
 
     l2.daemon.wait_for_log('Opener is below fee plus reserve')
     l1.rpc.waitsendpay(big, TIMEOUT)
