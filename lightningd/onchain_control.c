@@ -268,7 +268,7 @@ static void onchain_tx_depth(struct channel *channel,
 /* Deferred restart of onchaind after a reorg */
 static void reorg_restart_onchaind(struct channel *channel);
 
-static void onchaind_reorg(struct channel *channel)
+static void onchaind_reorg(struct channel *channel, u32 delay_seconds)
 {
 	struct lightningd *ld = channel->peer->ld;
 
@@ -277,8 +277,15 @@ static void onchaind_reorg(struct channel *channel)
 	onchaind_abandon_replay(channel);
 
 	/* Defer restart: remove_tip() may be iterating txwatches. */
-	new_reltimer(ld->timers, channel, time_from_sec(0),
+	new_reltimer(ld->timers, channel, time_from_sec(delay_seconds),
 		     reorg_restart_onchaind, channel);
+}
+
+/* The chain doesn't match what we're replaying.  Our topology has to catch up
+ * first, so don't spin until it does. */
+static void onchaind_replay_reorg(struct channel *channel)
+{
+	onchaind_reorg(channel, channel->peer->ld->topology->poll_seconds);
 }
 
 /**
@@ -305,7 +312,7 @@ static enum watch_result onchain_tx_watched(struct lightningd *ld,
 	}
 
 	if (depth == 0) {
-		onchaind_reorg(channel);
+		onchaind_reorg(channel, 0);
 
 		/* We will most likely be freed, so this is a noop */
 		return KEEP_WATCHING;
@@ -541,7 +548,7 @@ static void replay_block(struct bitcoind *bitcoind,
 		if (!channel->onchaind_replay_blkid ||
 		    !bitcoin_blkid_eq(&bitcoind->ld->topology->tip->blkid,
 				      channel->onchaind_replay_blkid)) {
-			onchaind_reorg(channel);
+			onchaind_replay_reorg(channel);
 			return;
 		}
 		convert_replay_txs(channel);
@@ -562,7 +569,11 @@ static void replay_block(struct bitcoind *bitcoind,
 			}
 		}
 		if (!found) {
-			onchaind_reorg(channel);
+			log_unusual(channel->log,
+				    "Funding spend is not in block %u: if this"
+				    " repeats, restart with a deeper --rescan",
+				    height);
+			onchaind_replay_reorg(channel);
 			return;
 		}
 		channel->onchaind_replay_blkid =
@@ -571,7 +582,7 @@ static void replay_block(struct bitcoind *bitcoind,
 	} else {
 		if (!bitcoin_blkid_eq(&blk->hdr.prev_hash,
 				      channel->onchaind_replay_blkid)) {
-			onchaind_reorg(channel);
+			onchaind_replay_reorg(channel);
 			return;
 		}
 		*channel->onchaind_replay_blkid = *blkid;
@@ -624,7 +635,7 @@ static void onchaind_replay(struct channel *channel)
 		if (!channel->onchaind_replay_blkid ||
 		    !bitcoin_blkid_eq(&topo->tip->blkid,
 				      channel->onchaind_replay_blkid)) {
-			onchaind_reorg(channel);
+			onchaind_replay_reorg(channel);
 			return;
 		}
 		convert_replay_txs(channel);

@@ -5531,3 +5531,44 @@ def test_onchaind_replay_reorg_during_spent_reply(node_factory, bitcoind):
     bitcoind.generate_block(99)
     l1.daemon.wait_for_log("onchaind complete, forgetting peer")
     wait_for(lambda: l1.rpc.listpeerchannels()["channels"] == [])
+
+
+@unittest.skipIf(TEST_NETWORK != "regtest", "must be able to invalidate blocks")
+def test_onchaind_replay_stale_spend_height(node_factory, bitcoind):
+    """If a reorg deeper than --rescan moved the close while we were down, we
+    must not spin restarting onchaind, and a deeper --rescan must fix it."""
+    l1, l2 = node_factory.line_graph(2, opts={'may_reconnect': True})
+
+    l2.stop()
+    l1.rpc.dev_fail(l2.info['id'])
+    l1.wait_for_channel_onchain(l2.info['id'])
+    close_txid = only_one(l1.rpc.listpeerchannels()['channels'])['scratch_txid']
+    bitcoind.generate_block(1, wait_for_mempool=close_txid)
+    l1.daemon.wait_for_log(' to ONCHAIN')
+    close_height = bitcoind.rpc.getblockcount()
+    bitcoind.generate_block(5)
+    sync_blockheight(bitcoind, [l1])
+    l1.stop()
+
+    # The close moves up a block, and the new chain is longer.
+    bitcoind.rpc.invalidateblock(bitcoind.rpc.getblockhash(close_height))
+    addr = bitcoind.rpc.getnewaddress()
+    bitcoind.rpc.generateblock(addr, [])
+    bitcoind.rpc.generateblock(addr, [bitcoind.rpc.getrawtransaction(close_txid)])
+    for _ in range(6):
+        bitcoind.rpc.generateblock(addr, [])
+
+    l1.daemon.opts['rescan'] = 0
+    l1.daemon.opts['dev-bitcoind-poll'] = 5
+    l1.start()
+    l1.daemon.wait_for_log('Funding spend is not in block {}'.format(close_height))
+    time.sleep(12)
+    l1.daemon.logs_catchup()
+    restarts = [line for line in l1.daemon.logs
+                if 'Restarting onchaind' in line]
+    assert len(restarts) <= 4
+
+    l1.daemon.opts['rescan'] = 20
+    l1.restart()
+    l1.daemon.wait_for_log('Resolved FUNDING_TRANSACTION/FUNDING_OUTPUT by OUR_UNILATERAL')
+    assert only_one(l1.rpc.listpeerchannels()['channels'])['state'] == 'ONCHAIN'
