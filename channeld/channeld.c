@@ -1401,7 +1401,7 @@ static bool want_fee_update(const struct peer *peer, u32 *target)
 
 	/* A splice that raised the reserve can leave us below it, and a
 	 * lower feerate is not always cheaper (fewer HTLCs are trimmed). */
-	if (val != current && !can_opener_afford_feerate(peer->channel, val)) {
+	if (val != current && !can_opener_afford_feerate(peer->channel, val, NULL)) {
 		status_debug("Cannot afford feerate %u, keeping %u",
 			     val, current);
 		return false;
@@ -2427,19 +2427,27 @@ static struct commitsig_info *handle_peer_commit_sig(struct peer *peer,
 	 * update_fee are checked at the old feerate, so this is the backstop.
 	 * A splice that raised the reserve can also leave an honest opener
 	 * below it: that is only allowed if this commitment neither adds its
-	 * HTLCs nor changes the fee (a lower one can untrim our HTLCs). */
+	 * HTLCs nor changes the fee (a lower one can untrim our HTLCs).
+	 * Our HTLCs can also have crossed its update: it couldn't know what
+	 * they would cost, and it must resend this same commitment if we
+	 * disconnect, so don't count those. */
 	if (peer->channel->opener == REMOTE) {
 		u32 feerate = channel_feerate(peer->channel, LOCAL);
 
 		status_debug("Feerates are %u/%u", feerate,
 			     channel_feerate(peer->channel, REMOTE));
-		if (!can_opener_afford_feerate(peer->channel, feerate)) {
+		if (!can_opener_afford_feerate(peer->channel, feerate, NULL)) {
+			const struct htlc **ours = tal_arr(tmpctx, const struct htlc *, 0);
 			bool opener_added = false;
 
-			for (i = 0; i < tal_count(changed_htlcs); i++)
+			for (i = 0; i < tal_count(changed_htlcs); i++) {
 				if (changed_htlcs[i]->state == RCVD_ADD_COMMIT)
 					opener_added = true;
-			if (opener_added || feerate != old_feerate)
+				else if (changed_htlcs[i]->state == RCVD_ADD_ACK_COMMIT)
+					tal_arr_expand(&ours, changed_htlcs[i]);
+			}
+			if ((opener_added || feerate != old_feerate)
+			    && !can_opener_afford_feerate(peer->channel, feerate, ours))
 				peer_failed_warn(peer->pps, &peer->channel_id,
 						 "Cannot afford fee and reserve"
 						 " at feerate %u", feerate);

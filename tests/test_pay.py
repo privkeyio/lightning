@@ -15,6 +15,7 @@ import os
 import pytest
 import random
 import re
+import signal
 import string
 import subprocess
 import time
@@ -7677,3 +7678,40 @@ def test_blinded_forward_policy(node_factory):
     # Must not SIGFPE on u32 wrap, and must not fail at onion decode.
     assert not l2.daemon.is_in_log(r"Failing HTLC because of an invalid payload")
     l3.daemon.wait_for_log(r"final incorrect amount")
+
+
+def test_crossing_htlcs_leave_opener_short(node_factory):
+    """HTLCs the opener has not seen yet raise the fee it owes as it spends
+    down to its limit: we must accept that, or reconnecting never recovers."""
+    feerates = (7500, 7500, 7500, 7500)
+    l1, l2 = node_factory.line_graph(2, fundamount=10**6, wait_for_announce=True,
+                                     opts=[{'may_reconnect': True, 'commit-time': 2000, 'feerates': feerates},
+                                           {'may_reconnect': True, 'commit-time': 10, 'feerates': feerates}])
+    l1.rpc.pay(l2.rpc.invoice(300000000, 'push', 'push')['bolt11'])
+    wait_for(lambda: all(only_one(n.rpc.listpeerchannels()['channels'])['htlcs'] == [] for n in (l1, l2)))
+    # Let l1's commit timer expire, so one commitment covers both sides' HTLCs.
+    time.sleep(3)
+    scid = first_scid(l1, l2)
+
+    def send(src, dst, amt, label):
+        inv = dst.rpc.invoice(amt, label, label)
+        src.rpc.sendpay([{'amount_msat': amt, 'id': dst.info['id'], 'delay': 18, 'channel': scid}],
+                        inv['payment_hash'], payment_secret=inv['payment_secret'])
+        return inv['payment_hash']
+
+    spendable = only_one(l1.rpc.listpeerchannels()['channels'])['spendable_msat']
+
+    # Neither side sees the other's HTLCs until connectd resumes.
+    connectd = int(subprocess.check_output(['pgrep', '-P', str(l1.daemon.proc.pid), '-f', 'lightning_connectd']).split()[0])
+    os.kill(connectd, signal.SIGSTOP)
+    try:
+        big = send(l1, l2, spendable, 'big')
+        small = [send(l2, l1, 1000000, 'small{}'.format(i)) for i in range(20)]
+    finally:
+        os.kill(connectd, signal.SIGCONT)
+
+    l2.daemon.wait_for_log('Opener is below fee plus reserve')
+    l1.rpc.waitsendpay(big, TIMEOUT)
+    for payment_hash in small:
+        l2.rpc.waitsendpay(payment_hash, TIMEOUT)
+    assert not l2.daemon.is_in_log('Cannot afford fee and reserve')
