@@ -45,7 +45,8 @@
  * counting both single- (open_channel) and dual-funded (open_channel2)
  * attempts.  Each in-flight open holds an uncommitted/unsaved channel, HSM
  * state, descriptors and an openingd/dualopend subdaemon, so we bound how many
- * a peer may keep open at once. */
+ * a peer may keep open at once.  A channel the peer opened keeps counting
+ * until its funding tx confirms - until then, nothing proves it exists. */
 #define MAX_INFLIGHT_OPENS 3
 
 /* FIXME: Reorder! */
@@ -2138,9 +2139,25 @@ static bool channel_state_opening(enum channel_state state)
 	abort();
 }
 
+static bool channel_unconfirmed_remote_open(const struct channel *channel)
+{
+	if (channel->opener != REMOTE || channel->scid)
+		return false;
+
+	/* Closing before it confirms still holds a subdaemon.  Not
+	 * CHANNELD_NORMAL: a zeroconf channel is usable before it has an
+	 * scid. */
+	return channel->state == CHANNELD_AWAITING_LOCKIN
+		|| channel->state == DUALOPEND_AWAITING_LOCKIN
+		|| channel->state == CHANNELD_SHUTTING_DOWN
+		|| channel->state == CLOSINGD_SIGEXCHANGE
+		|| channel->state == CLOSINGD_COMPLETE;
+}
+
 /* Count in-flight channel opens for this peer: the single-funded opening
- * channel (if any) plus every dual-funded open which has not yet got a
- * funding transaction. */
+ * channel (if any), every dual-funded open which has not yet got a
+ * funding transaction, and every channel they opened which hasn't
+ * confirmed yet. */
 static size_t num_inflight_opens(const struct peer *peer)
 {
 	struct channel *c;
@@ -2150,10 +2167,29 @@ static size_t num_inflight_opens(const struct peer *peer)
 		n++;
 
 	list_for_each(&peer->channels, c, list) {
-		if (channel_state_opening(c->state))
+		if (channel_state_opening(c->state)
+		    || channel_unconfirmed_remote_open(c))
 			n++;
 	}
 	return n;
+}
+
+static const u8 *too_many_inflight_opens(const struct peer *peer,
+					 const struct channel_id *channel_id,
+					 u16 msgtype)
+{
+	size_t n = num_inflight_opens(peer);
+
+	if (n < MAX_INFLIGHT_OPENS)
+		return NULL;
+
+	log_peer_debug(peer->ld->log, &peer->id,
+		       "Rejecting %s %s: too many inflight opens (%zu)",
+		       peer_wire_name(msgtype),
+		       fmt_channel_id(tmpctx, channel_id), n);
+	return towire_errorfmt(tmpctx, channel_id,
+			       "Too many inflight channel opens (max %u)",
+			       MAX_INFLIGHT_OPENS);
 }
 
 /* Does this peer have another channel which still wants peer comms,
@@ -2303,6 +2339,10 @@ void handle_peer_spoke(struct lightningd *ld, const u8 *msg)
 						"Multiple simultaneous opens not supported");
 			goto send_error;
 		}
+		error = too_many_inflight_opens(peer, &channel_id, msgtype);
+		if (error)
+			goto send_error;
+
 		peer->uncommitted_channel = new_uncommitted_channel(peer);
 		peer->uncommitted_channel->cid = channel_id;
 		pfd = sockpair(tmpctx, channel, &other_fd, &error);
@@ -2321,24 +2361,9 @@ void handle_peer_spoke(struct lightningd *ld, const u8 *msg)
 			goto send_error;
 		}
 
-		/* Bound the number of concurrent opens from this peer.  We
-		 * reject before allocating any channel, HSM state or subdaemon,
-		 * keeping per-peer resource use bounded.  We disconnect rather
-		 * than just failing this open: connectd has already allocated a
-		 * subd for the temporary channel id and we have no way to make
-		 * it drop one, so leaving the connection up would let the peer
-		 * accumulate orphaned subds. */
-		if (num_inflight_opens(peer) >= MAX_INFLIGHT_OPENS) {
-			log_peer_debug(ld->log, &peer->id,
-				       "Rejecting open_channel2 %s: too many"
-				       " inflight opens (%zu)",
-				       fmt_channel_id(tmpctx, &channel_id),
-				       num_inflight_opens(peer));
-			error = towire_errorfmt(tmpctx, &channel_id,
-						"Too many inflight channel opens (max %u)",
-						MAX_INFLIGHT_OPENS);
+		error = too_many_inflight_opens(peer, &channel_id, msgtype);
+		if (error)
 			goto send_error;
-		}
 
 		channel = new_unsaved_channel(peer,
 					      peer->ld->config.fee_base,
@@ -2724,6 +2749,26 @@ void channel_watch_depth(struct lightningd *ld,
 			 funding_depth_cb,
 			 funding_reorged_cb,
 			 channel);
+}
+
+/* At startup the rescan finds a recent funding output again, which starts
+ * the depth watch.  It never sees an older one, so start it from the scid. */
+static void channel_rewatch_depth(struct lightningd *ld, struct channel *channel)
+{
+	u32 funding_height, tip_height;
+
+	if (!channel->scid || is_stub_scid(*channel->scid))
+		return;
+
+	funding_height = short_channel_id_blocknum(*channel->scid);
+	tip_height = get_block_height(ld->topology);
+	if (funding_height > tip_height)
+		return;
+
+	/* The watch only fires on the next block, but the peer's channel_ready
+	 * and first HTLC can arrive before that. */
+	channel->depth = tip_height - funding_height + 1;
+	channel_watch_depth(ld, funding_height, channel);
 }
 
 /* We see this tx output spend to the funding address. */
@@ -3279,7 +3324,6 @@ static void setup_peer(struct peer *peer)
 			channel_watch_inflight_outs(ld, channel);
 			continue;
 
-		/* Normal cases where we watch funding */
 		/* channeld holds a shutdown until a pending splice locks,
 		 * so keep watching it (not dual-open candidates, which are
 		 * not splices). */
@@ -3290,7 +3334,13 @@ static void setup_peer(struct peer *peer)
 					watch_splice_inflight(ld, inflight);
 			break;
 
+		/* Lockin still needs the funding depth. */
 		case CHANNELD_AWAITING_LOCKIN:
+			channel_watch_funding(ld, channel);
+			channel_rewatch_depth(ld, channel);
+			break;
+
+		/* Normal cases where we watch funding */
 		case CHANNELD_NORMAL:
 		case CLOSINGD_SIGEXCHANGE:
 		/* We still want to watch spend, to tell onchaind: */

@@ -1027,6 +1027,20 @@ static void update_knowledge_from_error(struct command *aux_cmd,
 		goto disable_channel;
 	}
 
+	/* BOLT #4:
+	 * Error handling for HTLCs with `path_key` is particularly fraught,
+	 * since differences in implementations (or versions) may be leveraged
+	 * to de-anonymize elements of the blinded path. Thus the decision turn
+	 * every error into `invalid_onion_blinding` which will be converted to
+	 * a normal onion error by the introduction point.
+	 */
+	/* A well-behaved blinded path returns errors at the introduction node's
+	 * layer, but our hops stop at the fake hop into it.  A larger index can
+	 * only come from a node which didn't do that: treat it as coming from the
+	 * destination, and never index hops[] with it. */
+	if (index > tal_count(attempt->hops))
+		index = tal_count(attempt->hops);
+
 	/* We learned something about prior nodes */
 	for (size_t i = 0; i < index; i++) {
 		req = payment_ignored_req(aux_cmd, attempt, "askrene-inform-channel");
@@ -1121,9 +1135,8 @@ static void update_knowledge_from_error(struct command *aux_cmd,
 		case WIRE_TEMPORARY_NODE_FAILURE:
 		case WIRE_REQUIRED_NODE_FEATURE_MISSING:
 		case WIRE_INVALID_ONION_BLINDING:
-			/* Blame hop *leading to* final node */
-			index--;
-			goto strange_error;
+			/* Handled below the switch */
+			break;
 
 		case WIRE_INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS: {
 			struct xpay *xpay = xpay_of(attempt->payment->plugin);
@@ -1152,6 +1165,23 @@ static void update_knowledge_from_error(struct command *aux_cmd,
 					   fmt_amount_msat(tmpctx, attempt_deliver(attempt)));
 			return;
 		}
+
+		/* The cases above which break get here, as do failcodes which
+		 * aren't onion_wire types at all (a one-byte reply gives -1).
+		 * No default: above, so the compiler flags a new type. */
+
+		/* A self-payment has no hops, so there is no channel to
+		 * blame. */
+		if (tal_count(attempt->hops) == 0) {
+			payment_give_up(aux_cmd, attempt->payment,
+					PAY_DESTINATION_PERM_FAIL,
+					"Self-payment failed: %s",
+					errmsg);
+			return;
+		}
+		/* Blame hop *leading to* final node */
+		index--;
+		goto strange_error;
 	} else {
 		/* Non-final node */
 		if (process_channel_update_from_onion_error(aux_cmd, attempt, index,

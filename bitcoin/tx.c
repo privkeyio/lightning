@@ -935,9 +935,11 @@ size_t bitcoin_tx_input_witness_weight(enum utxotype utxotype)
 		 * to `1` and witness: <remote_sig>
 		 * Otherwise, this output is a simple P2WPKH to `remotepubkey`.
 		 */
-		/* Only the anchors form is P2WSH, so the witness is the sig
-		 * and that script: 37 bytes, or up to 39 with a lease's csv. */
-		return bitcoin_tx_input_sig_weight() + 1 + 39;
+		/* Only anchor channels give us a P2WSH to_remote (otherwise it's
+		 * P2WPKH): the witness is <sig> <wscript>, and a lease csv can
+		 * make wscript longer, so assume the longest. */
+		return bitcoin_tx_input_sig_weight()
+			+ 1 + TO_REMOTE_ANCHORED_WSCRIPT_MAX_LEN;
 	case UTXO_P2TR:
 		/* Unified Schnorr signatures include an explicit sighash byte. */
 		return 1 + 64 + !is_elements(chainparams);

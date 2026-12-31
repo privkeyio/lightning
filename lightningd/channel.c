@@ -440,6 +440,7 @@ struct channel *new_unsaved_channel(struct peer *peer,
 	channel->pre_splice_reserves = NULL;
 	channel->earlier_reserves = NULL;
 	channel->earlier_reserves_floor = false;
+	channel->onchaind_replay_blkid = NULL;
 	/* Nothing happened yet */
 	memset(&channel->stats, 0, sizeof(channel->stats));
 	channel->state_changes = tal_arr(channel, struct channel_state_change *, 0);
@@ -743,6 +744,7 @@ struct channel *new_channel(struct peer *peer, u64 dbid,
 	channel->pre_splice_reserves = NULL;
 	channel->earlier_reserves = NULL;
 	channel->earlier_reserves_floor = false;
+	channel->onchaind_replay_blkid = NULL;
 	channel->num_onchain_spent_calls = 0;
 	channel->stats = *stats;
 	channel->state_changes = tal_steal(channel, state_changes);
