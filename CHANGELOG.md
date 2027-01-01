@@ -4,6 +4,65 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [26.06.12] - 2026-12-16: "Quantum-Resistant Lightning Channel IX"
+
+This point release is recommended for all users.
+
+### Fixed
+
+ - lightningd: restarting while a closed channel was still being resolved on chain could leave duplicate watches behind; when later transactions spent the watched outputs, lightningd could use a huge amount of memory and CPU and stop responding. Also fixes `onchaind` replay dropping watches on transactions with multiple watched inputs (e.g. chained anchor HTLC-timeout transactions).
+ - lightningd: detect and recover from chain reorganizations occurring during `onchaind` replay.
+ - lightningd: a channel no longer stays in `CHANNELD_AWAITING_LOCKIN` when the peer's `channel_ready` arrives after a restart and the funding is older than the startup rescan.
+
+## [26.06.11] - 2026-12-15: "Quantum-Resistant Lightning Channel VIII"
+
+This point release is recommended for all users.
+
+### Changed
+
+ - offers: replies to incoming onion messages are only sent over an onion message route, never by connecting directly to the peer.
+ - clnrest: the websocket notification stream now requires a rune allowing `clnrest-notifications` (previously `listclnrest-notifications`).
+ - JSON-RPC: 'listpeers' no longer accepts 'level=io', io logs are only available in the log file ('--log-level=io')
+ - JSON-RPC: `clnrest-register-path` requires an unrestricted rune when called through a rune.
+ - lightningd: a peer can have at most three channels it opened to us waiting for their funding transaction to confirm; further opens from that peer are refused until one of them reaches its confirmation depth.
+
+### Fixed
+
+ - Protocol: channel_type feature bits are now handled correctly during channel opening.
+ - Offers: invoices whose invoice_node_id does not match offer_issuer_id are now rejected, as the spec requires.
+ - Splicing: stricter validation of splice amounts and of the peer's tx_signatures, as BOLT 2 requires.
+ - xpay: errors returned from inside a blinded path are now attributed to the payment's destination
+ - clnrest: rune checks now use exactly the parameters the command is called with.
+ - dual-funding: confirmed-input checks are now cancelled when the open negotiation they belong to ends.
+ - Protocol: we now accept a commitment transaction on which the channel opener cannot pay the whole fee because of updates sent by both sides at once, as other implementations do.
+ - Spending a `to_remote` output from an anchor channel close now pays the requested feerate, rather than up to 9 vbytes less per input, which could fail with "min relay fee not met".
+ - xpay: handle onion failure codes from the destination which it did not recognize.
+ - xpay: a self-payment failed by an `invoice_payment` hook with an unexpected failure code now returns an error.
+ - lightningd: a channel announcement whose block bitcoind cannot supply (for example on a pruned node) is now ignored.
+ - clnrest: an XML request whose root element holds text, not child elements, now returns an error.
+ - onchaind: HTLC outputs on a peer's unilateral close that are too small to sweep at current fees are still watched until the HTLC expires, and their preimage is passed on if the peer claims them.
+ - connectd: at the websocket connection limit, the oldest connection that hasn't finished its handshake is closed instead of refusing new clients.
+ - dual-funding: the 252 input and 252 output limits are now checked as soon as interactive transaction construction completes.
+ - lightningd: `sendpay` and `injectpaymentonion` now check every earlier payment for a single-use `invoicerequest`, not just the first.
+ - Plugins: `funder` now releases funds reserved for a dual-funding open or RBF attempt that ended before it answered.
+ - dual-funding: a peer's P2WSH inputs are no longer counted as having no witness when checking they pay their share of fees.
+ - dual-funding: our inputs are unreserved if a peer's witnesses make the funding tx underpay.
+ - JSON-RPC: 'sendonion', 'sendpay' and 'injectpaymentonion' now reject a first-hop amount below the delivered amount.
+ - connectd: we only use `remote_addr` from peers we connected to when discovering the address we announce.
+ - JSON-RPC: `invoice`, `createinvoice` and `signinvoice` now return an error for an invoice too large to encode.
+ - dual-funding: refuse an RBF attempt whose funding contribution is out of range.
+ - lightningd: don't resend `announcement_signatures` on reconnect unless the channel is ready to be announced.
+ - Protocol: we no longer send shutdown while a splice is not yet locked, as BOLT 2 requires; a close issued in that window starts once the splice locks.
+ - connectd: free per-channel state as soon as we reply to a peer's message with an error, instead of keeping it until the peer disconnects.
+ - runes: `pname` restrictions now refuse escaped parameter names and compare string values after unescaping.
+ - Splicing: splices now respect the channel reserve, as BOLT 2 requires, and the channel opener must still afford the commitment transaction fee after a splice-out.
+ - lsps-plugin: the LSPS2 service now uses each JIT channel buy for one channel only, enforces the advertised min_payment_size_msat, and stops waiting for the JIT channel after a timeout.
+ - lsps-plugin: the LSPS2 client now checks the opening fee deducted by the LSP on JIT channel payments, as bLIP-52 requires.
+ - Plugins: the penalty transaction passed to the `commitment_revocation` hook (used by watchtowers) is now valid when the two sides asked for different `to_self_delay`s.
+ - dual-fund/splice: fail the interactive channel negotiation if an output, or the sum of the outputs, exceeds 21M BTC, instead of aborting.
+ - lightningd: a malformed or truncated block from the Bitcoin backend is now rejected instead of crashing or reading past its end.
+ - Docker: the VLS remote signer in the Docker image is only built from the reviewed VLS commit.
+
 ## [26.06.10] - 2026-11-05: "Quantum-Resistant Lightning Channel VII"
 
 This point release is recommended for all users.

@@ -190,8 +190,10 @@ u32 approx_max_feerate(const struct channel *channel);
  * can_opener_afford_feerate: could the opener pay the fee?
  * @channel: The channel state
  * @feerate: The feerate in satoshi per 1000 bytes.
+ * @ignore: HTLCs (already in the channel) whose fee we don't count, or NULL.
  */
-bool can_opener_afford_feerate(const struct channel *channel, u32 feerate);
+bool can_opener_afford_feerate(const struct channel *channel, u32 feerate,
+			       const struct htlc **ignore);
 
 /**
  * htlc_dust_ok: will this feerate keep our dusted htlc's beneath

@@ -793,7 +793,8 @@ static const u8 *send_onion(const tal_t *ctx, struct lightningd *ld,
 	}
 
 static struct command_result *check_invoice_request_usage(struct command *cmd,
-							  const struct sha256 *local_invreq_id)
+							  const struct sha256 *local_invreq_id,
+							  const struct sha256 *rhash)
 {
 	enum offer_status status;
 	struct db_stmt *stmt;
@@ -817,21 +818,26 @@ static struct command_result *check_invoice_request_usage(struct command *cmd,
 		return NULL;
 
 	/* OK, we must not attempt more than one payment at once for
-	 * single_use invoice_request we publish! */
-	stmt = payments_by_invoice_request(cmd->ld->wallet, local_invreq_id);
-	if (stmt) {
+	 * single_use invoice_request we publish!  Other parts of the
+	 * same (multi-part) payment are fine, though */
+	for (stmt = payments_by_invoice_request(cmd->ld->wallet, local_invreq_id);
+	     stmt;
+	     stmt = payments_next(cmd->ld->wallet, stmt)) {
 		const struct wallet_payment *payment;
 		payment = payment_get_details(tmpctx, stmt);
 
-		tal_free(stmt);
 		switch (payment->status) {
 		case PAYMENT_COMPLETE:
+			tal_free(stmt);
 			return command_fail(cmd, PAY_INVOICE_REQUEST_INVALID,
 					    "Single-use invoice_request already paid"
 					    " with %s",
 					    fmt_sha256(tmpctx,
 						       &payment->payment_hash));
 		case PAYMENT_PENDING:
+			if (sha256_eq(&payment->payment_hash, rhash))
+				break;
+			tal_free(stmt);
 			return command_fail(cmd, PAY_INVOICE_REQUEST_INVALID,
 					    "Single-use invoice_request already"
 					    " in progress with %s",
@@ -1106,7 +1112,7 @@ send_payment_core(struct lightningd *ld,
 	if (payment)
 		return sendpay_success(cmd, payment, NULL);
 
-	ret = check_invoice_request_usage(cmd, local_invreq_id);
+	ret = check_invoice_request_usage(cmd, local_invreq_id, rhash);
 	if (ret)
 		return ret;
 
@@ -1359,6 +1365,13 @@ static struct command_result *json_sendonion(struct command *cmd,
 			 p_opt_def("total_amount_msat", param_msat, &total_msat, AMOUNT_MSAT(0)),
 			 NULL))
 		return command_param_failed();
+
+	if (amount_msat_less(first_hop->amount, *msat))
+		return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
+				    "first_hop.amount_msat %s must be at"
+				    " least amount_msat %s",
+				    fmt_amount_msat(tmpctx, first_hop->amount),
+				    fmt_amount_msat(tmpctx, *msat));
 
 	/* If groupid was not provided default to incrementing from the previous one. */
 	if (group == NULL) {
@@ -1642,6 +1655,14 @@ static struct command_result *json_sendpay(struct command *cmd,
 					    fmt_amount_msat(tmpctx, *msat));
 	}
 
+	/* The first hop pays for everything after it, so it can never be less than what we deliver */
+	if (amount_msat_less(route[0].amount, final_amount))
+		return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
+				    "First hop amount %s is less than"
+				    " final amount %s",
+				    fmt_amount_msat(tmpctx, route[0].amount),
+				    fmt_amount_msat(tmpctx, final_amount));
+
 	if (*partid && !payment_secret)
 		return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
 				    "partid requires payment_secret");
@@ -1909,7 +1930,7 @@ static struct command_result *json_injectpaymentonion(struct command *cmd,
 
 	/* This checks we're not trying to pay our a locally-generated
 	 * invoice_request more than once. */
-	ret = check_invoice_request_usage(cmd, local_invreq_id);
+	ret = check_invoice_request_usage(cmd, local_invreq_id, payment_hash);
 	if (ret)
 		return ret;
 
@@ -2100,6 +2121,14 @@ static struct command_result *json_injectpaymentonion(struct command *cmd,
 				       next_path_key);
 	} else
 		next_path_key = NULL;
+
+	/* We cant deliver more than we forward */
+	if (amount_msat_greater(*destination_msat, payload->amt_to_forward))
+		return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
+				    "destination_msat %s is greater than"
+				    " onion amt_to_forward %s",
+				    fmt_amount_msat(tmpctx, *destination_msat),
+				    fmt_amount_msat(tmpctx, payload->amt_to_forward));
 
 	if (command_check_only(cmd))
 		return command_check_done(cmd);

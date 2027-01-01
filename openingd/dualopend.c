@@ -773,30 +773,6 @@ static char *check_balances(const tal_t *ctx,
 				    &state->our_funding_pubkey,
 				    &state->their_funding_pubkey);
 
-	/*
-	 * BOLT #2:
-	 * The receiving node: ...
-	 * - MUST fail the negotiation if: ...
-	 *  - there are more than 252 inputs
-	 */
-	if (tx_state->psbt->num_inputs > MAX_FUNDING_INPUTS)
-		return tal_fmt(ctx,
-			       "Too many inputs. Have %zu,"
-			       " Max allowed %u",
-			       tx_state->psbt->num_inputs,
-			       MAX_FUNDING_INPUTS);
-	/*
-	 * BOLT #2:
-	 * The receiving node: ...
-	 * - MUST fail the negotiation if: ...
-	 *  - there are more than 252 outputs
-	 */
-	if (tx_state->psbt->num_outputs > MAX_FUNDING_OUTPUTS)
-		return tal_fmt(ctx, "Too many inputs. Have %zu,"
-			       " Max allowed %u",
-			       tx_state->psbt->num_outputs,
-			       MAX_FUNDING_OUTPUTS);
-
 	/* Find funding output, check balance */
 	if (find_txout(psbt,
 		       scriptpubkey_p2wsh(tmpctx, funding_wscript),
@@ -865,6 +841,8 @@ static char *check_balances(const tal_t *ctx,
 	for (size_t i = 0; i < psbt->num_inputs; i++) {
 		struct amount_sat amt =
 			psbt_input_get_amount(psbt, i);
+		/* Witnesses are unknown until tx_signatures, so both sides must count every input the same way */
+		size_t input_weight = psbt_input_get_min_weight(psbt, i);
 
 		/* Add to total balance check */
 		if (!amount_sat_add(&tot_input_amt,
@@ -881,15 +859,13 @@ static char *check_balances(const tal_t *ctx,
 					    initiator_inputs, amt);
 			assert(ok);
 
-			initiator_weight +=
-				psbt_input_get_weight(psbt, i, PSBT_GUESS_ZERO);
+			initiator_weight += input_weight;
 		} else {
 			ok = amount_sat_add(&accepter_inputs,
 					    accepter_inputs, amt);
 			assert(ok);
 
-			accepter_weight +=
-				psbt_input_get_weight(psbt, i, PSBT_GUESS_ZERO);
+			accepter_weight += input_weight;
 		}
 	}
 	tot_output_amt = AMOUNT_SAT(0);
@@ -2268,6 +2244,33 @@ static bool run_tx_interactive(struct state *state,
 			if (aborted)
 				return false;
 		}
+	}
+
+	/* Check these before anything else looks at the inputs - with
+	 * require_confirmed_inputs, each one costs a bitcoind lookup
+	 *
+	 * BOLT #2:
+	 * The receiving node: ...
+	 * - MUST fail the negotiation if: ...
+	 *  - there are more than 252 inputs
+	 */
+	if (psbt->num_inputs > MAX_FUNDING_INPUTS) {
+		open_abort(state, "Too many inputs. Have %zu,"
+			   " Max allowed %u",
+			   psbt->num_inputs, MAX_FUNDING_INPUTS);
+		return false;
+	}
+	/*
+	 * BOLT #2:
+	 * The receiving node: ...
+	 * - MUST fail the negotiation if: ...
+	 *  - there are more than 252 outputs
+	 */
+	if (psbt->num_outputs > MAX_FUNDING_OUTPUTS) {
+		open_abort(state, "Too many outputs. Have %zu,"
+			   " Max allowed %u",
+			   psbt->num_outputs, MAX_FUNDING_OUTPUTS);
+		return false;
 	}
 
 	/* Sort psbt! */
@@ -3779,6 +3782,12 @@ static void rbf_local_start(struct state *state, u8 *msg)
 	check_channel_id(state, &cid, &state->channel_id);
 
 	if (ack_rbf_tlvs && ack_rbf_tlvs->funding_output_contribution) {
+		if (*ack_rbf_tlvs->funding_output_contribution < 0) {
+			open_abort(state,
+				   "Negative funding_output_contribution %"PRIi64,
+				   *ack_rbf_tlvs->funding_output_contribution);
+			return;
+		}
 		tx_state->accepter_funding =
 			amount_sat(*ack_rbf_tlvs->funding_output_contribution);
 
@@ -3909,8 +3918,24 @@ static void rbf_remote_start(struct state *state, const u8 *rbf_msg)
 
 	/* Maybe they want a different funding amount! */
 	if (init_rbf_tlvs && init_rbf_tlvs->funding_output_contribution) {
+		if (*init_rbf_tlvs->funding_output_contribution < 0) {
+			open_abort(state,
+				   "Negative funding_output_contribution %"PRIi64,
+				   *init_rbf_tlvs->funding_output_contribution);
+			goto free_rbf_ctx;
+		}
 		tx_state->opener_funding =
 			amount_sat(*init_rbf_tlvs->funding_output_contribution);
+
+		if (amount_sat_greater(tx_state->opener_funding,
+				       max_channel_funding(state->our_features,
+							   state->their_features))) {
+			open_abort(state,
+				   "opener's funding_satoshis %s too large",
+				   fmt_amount_sat(tmpctx,
+						  tx_state->opener_funding));
+			goto free_rbf_ctx;
+		}
 
 		if (!amount_sat_eq(tx_state->opener_funding,
 				   state->tx_state->opener_funding))

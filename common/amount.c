@@ -401,6 +401,7 @@ WARN_UNUSED_RESULT bool amount_msat_add_sat_s64(struct amount_msat *val,
 						struct amount_msat a,
 						s64 b)
 {
+	/* -b overflows for INT64_MIN - negate as unsigned instead */
 	if (b < 0)
 		return amount_msat_sub_sat(val, a, amount_sat(-(u64)b));
 	else

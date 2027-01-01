@@ -492,6 +492,7 @@ struct pending_in {
 	struct list_node list;
 	struct io_conn *conn;
 	struct wireaddr_internal addr;
+	enum is_websocket is_websocket;
 };
 
 static void destroy_pending_in(struct pending_in *pin)
@@ -581,6 +582,7 @@ static struct io_plan *conn_in(struct io_conn *conn,
 	pin = tal(conn, struct pending_in);
 	pin->conn = conn;
 	pin->addr = conn_in_arg->addr;
+	pin->is_websocket = conn_in_arg->is_websocket;
 	list_add_tail(&daemon->pending_in, &pin->list);
 	tal_add_destructor(pin, destroy_pending_in);
 
@@ -727,6 +729,39 @@ static struct io_plan *connection_in(struct io_conn *conn,
 	return conn_in(conn, &conn_in_arg);
 }
 
+/* Each websocket connection costs us a whole helper process, so we cap how
+ * many can exist at once.  This covers the whole lifetime of the
+ * connection.  At the cap we evict the oldest websocket connection which
+ * hasn't sent init yet (like close_random_connection() does), so idle
+ * handshakers can't lock out real clients.  Connections which did send init
+ * are never evicted here: if they fill every slot, newcomers are refused. */
+#define MAX_WEBSOCKET_HELPERS 256
+
+/* Close the oldest websocket connection that hasn't sent init: false if none. */
+static bool close_oldest_pending_websocket(struct daemon *daemon)
+{
+	struct pending_in *pin;
+
+	list_for_each(&daemon->pending_in, pin, list) {
+		if (pin->is_websocket != WEBSOCKET)
+			continue;
+		status_debug("Too many websocket connections (%zu): closing"
+			     " %s which has not sent init",
+			     daemon->num_websocket_helpers,
+			     fmt_wireaddr_internal(tmpctx, &pin->addr));
+		/* Frees pin (and the helper slot) right away */
+		io_close(pin->conn);
+		return true;
+	}
+	return false;
+}
+
+static void destroy_websocket_conn(struct io_conn *conn, struct daemon *daemon)
+{
+	assert(daemon->num_websocket_helpers > 0);
+	daemon->num_websocket_helpers--;
+}
+
 /*~ <hello>I speak web socket</hello>.
  *
  * Actually that's dumb, websocket (aka rfc6455) looks nothing like that. */
@@ -737,6 +772,7 @@ static struct io_plan *websocket_connection_in(struct io_conn *conn,
 	pid_t childpid;
 	int err;
 	struct conn_in conn_in_arg;
+	struct io_conn *helper_conn;
 
 	/* Did we fail to accept? */
 	if (!conn)
@@ -745,6 +781,22 @@ static struct io_plan *websocket_connection_in(struct io_conn *conn,
 	conn_in_arg.addr.u.wireaddr.is_websocket = true;
 	if (!get_remote_address(conn, &conn_in_arg.addr))
 		return io_close(conn);
+
+	/* At the cap, make room by evicting a pending one, else refuse. */
+	if (daemon->num_websocket_helpers >= MAX_WEBSOCKET_HELPERS
+	    && !close_oldest_pending_websocket(daemon)) {
+		/* Attackers can trigger this at will: don't spam the log. */
+		static bool refusal_logged = false;
+		enum log_level level = refusal_logged ? LOG_DBG : LOG_UNUSUAL;
+
+		refusal_logged = true;
+		status_fmt(level, NULL,
+			   "Too many websocket connections"
+			   " (%zu): dropping %s",
+			   daemon->num_websocket_helpers,
+			   fmt_wireaddr_internal(tmpctx, &conn_in_arg.addr));
+		return io_close(conn);
+	}
 
 	status_debug("Websocket connection in from %s",
 		     fmt_wireaddr_internal(tmpctx, &conn_in_arg.addr));
@@ -809,7 +861,15 @@ static struct io_plan *websocket_connection_in(struct io_conn *conn,
 	/* New connection actually talks to proxy process. */
 	conn_in_arg.daemon = daemon;
 	conn_in_arg.is_websocket = true;
-	io_new_conn(tal_parent(conn), childmsg[0], conn_in, &conn_in_arg);
+	helper_conn = io_new_conn(tal_parent(conn), childmsg[0],
+				  conn_in, &conn_in_arg);
+
+	/* The slot lives as long as this conn: through the handshake and,
+	 * if that succeeds, as peer->to_peer until the peer is freed. */
+	if (helper_conn) {
+		daemon->num_websocket_helpers++;
+		tal_add_destructor2(helper_conn, destroy_websocket_conn, daemon);
+	}
 
 	/* Abandon original (doesn't close since child has dup'd fd) */
 	return io_close(conn);
@@ -2099,8 +2159,17 @@ static void peer_send_msg(struct io_conn *conn,
 	/* This can happen if peer hung up on us (or wrong counter
 	 * if it reconnected). */
 	peer = peer_htable_get(daemon->peers, &id);
-	if (peer && peer->counter == counter)
-		inject_peer_msg(peer, take(sendmsg));
+	if (!peer || peer->counter != counter)
+		return;
+
+	if (fromwire_peektype(sendmsg) == WIRE_ERROR
+	    || fromwire_peektype(sendmsg) == WIRE_WARNING) {
+		struct channel_id channel_id;
+		if (extract_channel_id(sendmsg, &channel_id))
+			drop_unclaimed_subd(peer, &channel_id);
+	}
+
+	inject_peer_msg(peer, take(sendmsg));
 }
 
 /* lightningd tells us about a new short_channel_id for a peer. */
@@ -2593,6 +2662,7 @@ int main(int argc, char *argv[])
 	daemon->gossmap_raw = NULL;
 	daemon->shutting_down = false;
 	daemon->max_connect_in_flight = 10;
+	daemon->num_websocket_helpers = 0;
 	daemon->dev_suppress_gossip = false;
 	daemon->custom_msgs = NULL;
 	daemon->dev_exhausted_fds = false;

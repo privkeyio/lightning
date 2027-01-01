@@ -1401,7 +1401,7 @@ static bool want_fee_update(const struct peer *peer, u32 *target)
 
 	/* A splice that raised the reserve can leave us below it, and a
 	 * lower feerate is not always cheaper (fewer HTLCs are trimmed). */
-	if (val != current && !can_opener_afford_feerate(peer->channel, val)) {
+	if (val != current && !can_opener_afford_feerate(peer->channel, val, NULL)) {
 		status_debug("Cannot afford feerate %u, keeping %u",
 			     val, current);
 		return false;
@@ -2427,19 +2427,27 @@ static struct commitsig_info *handle_peer_commit_sig(struct peer *peer,
 	 * update_fee are checked at the old feerate, so this is the backstop.
 	 * A splice that raised the reserve can also leave an honest opener
 	 * below it: that is only allowed if this commitment neither adds its
-	 * HTLCs nor changes the fee (a lower one can untrim our HTLCs). */
+	 * HTLCs nor changes the fee (a lower one can untrim our HTLCs).
+	 * Our HTLCs can also have crossed its update: it couldn't know what
+	 * they would cost, and it must resend this same commitment if we
+	 * disconnect, so don't count those. */
 	if (peer->channel->opener == REMOTE) {
 		u32 feerate = channel_feerate(peer->channel, LOCAL);
 
 		status_debug("Feerates are %u/%u", feerate,
 			     channel_feerate(peer->channel, REMOTE));
-		if (!can_opener_afford_feerate(peer->channel, feerate)) {
+		if (!can_opener_afford_feerate(peer->channel, feerate, NULL)) {
+			const struct htlc **ours = tal_arr(tmpctx, const struct htlc *, 0);
 			bool opener_added = false;
 
-			for (i = 0; i < tal_count(changed_htlcs); i++)
+			for (i = 0; i < tal_count(changed_htlcs); i++) {
 				if (changed_htlcs[i]->state == RCVD_ADD_COMMIT)
 					opener_added = true;
-			if (opener_added || feerate != old_feerate)
+				else if (changed_htlcs[i]->state == RCVD_ADD_ACK_COMMIT)
+					tal_arr_expand(&ours, changed_htlcs[i]);
+			}
+			if ((opener_added || feerate != old_feerate)
+			    && !can_opener_afford_feerate(peer->channel, feerate, ours))
 				peer_failed_warn(peer->pps, &peer->channel_id,
 						 "Cannot afford fee and reserve"
 						 " at feerate %u", feerate);
@@ -3153,8 +3161,8 @@ static void handle_peer_shutdown(struct peer *peer, const u8 *shutdown)
 	struct tlv_shutdown_tlvs *tlvs;
 	struct bitcoin_outpoint *wrong_funding;
 
-	/* DTODO: Ensure `shutdown` follows new splice related rules once
-	 * completed in the spec */
+	/* If a splice isn't locked yet, the peer shouldn't send this, but we
+	 * reply anyway: see shutdown_held() */
 
 	if (!fromwire_shutdown(tmpctx, shutdown, &channel_id, &scriptpubkey,
 			       &tlvs))
@@ -3828,14 +3836,19 @@ static struct amount_sat check_balances(struct peer *peer,
 {
 	struct amount_sat min_initiator_fee, min_accepter_fee,
 			  max_initiator_fee, max_accepter_fee,
-			  funding_amount_res;
+			  funding_amount_res, max_funding;
 	struct amount_msat funding_amount,
 			   initiator_fee, accepter_fee;
 	struct amount_msat in[NUM_TX_ROLES], out[NUM_TX_ROLES],
-			   pending_htlcs[NUM_TX_ROLES];
+			   pending_htlcs[NUM_TX_ROLES],
+			   new_balance[NUM_TX_ROLES];
+	s64 relative[NUM_TX_ROLES];
+	enum tx_role fee_payer, other;
+	struct amount_sat dust_limit, commit_fee;
+	struct amount_msat opener_after_fee;
 	struct htlc_map_iter it;
 	const struct htlc *htlc;
-	bool opener = our_role == TX_INITIATOR;
+	bool opener = our_role == TX_INITIATOR, large_ok;
 	u8 *msg;
 
 	/* The channel funds less any pending htlcs */
@@ -4111,6 +4124,66 @@ static struct amount_sat check_balances(struct peer *peer,
 				 fmt_amount_sat(tmpctx, max_accepter_fee));
 	}
 
+	/* check_splice_reserves() handles the reserve.  The opener must also
+	 * still afford the commitment, and it must keep an output. */
+	relative[TX_INITIATOR] = peer->splicing->opener_relative;
+	relative[TX_ACCEPTER] = peer->splicing->accepter_relative;
+	new_balance[TX_INITIATOR] = peer->channel->view->owed[opener ? LOCAL : REMOTE];
+	new_balance[TX_ACCEPTER] = peer->channel->view->owed[opener ? REMOTE : LOCAL];
+	for (enum tx_role role = TX_INITIATOR; role < NUM_TX_ROLES; role++) {
+		if (!amount_msat_add_sat_s64(&new_balance[role],
+					     new_balance[role],
+					     relative[role]))
+			status_failed(STATUS_FAIL_INTERNAL_ERROR,
+				      "Splice balance underflow");
+	}
+
+	dust_limit = peer->channel->config[LOCAL].dust_limit;
+	if (amount_sat_less(dust_limit, peer->channel->config[REMOTE].dust_limit))
+		dust_limit = peer->channel->config[REMOTE].dust_limit;
+
+	fee_payer = (peer->channel->opener == LOCAL) == opener
+		? TX_INITIATOR : TX_ACCEPTER;
+	other = fee_payer == TX_INITIATOR ? TX_ACCEPTER : TX_INITIATOR;
+	commit_fee = commit_tx_base_fee(max_unsigned(channel_feerate(peer->channel, LOCAL),
+						     channel_feerate(peer->channel, REMOTE)),
+					htlc_map_count(peer->channel->htlcs),
+					channel_has(peer->channel, OPT_ANCHOR_OUTPUTS_DEPRECATED),
+					channel_has(peer->channel, OPT_ANCHORS_ZERO_FEE_HTLC_TX));
+	/* BOLT #3:
+	 * If `option_anchors` applies to the commitment
+	 * transaction, also subtract two times the fixed anchor size
+	 * of 330 sats from the funder (either `to_local` or `to_remote`)
+	 */
+	if (channel_has_anchors(peer->channel)
+	    && !amount_sat_add(&commit_fee, commit_fee, AMOUNT_SAT(660)))
+		status_failed(STATUS_FAIL_INTERNAL_ERROR,
+			      "Cannot add 660 sats to %s for anchor",
+			      fmt_amount_sat(tmpctx, commit_fee));
+
+	if (relative[fee_payer] < 0
+	    && amount_msat_less_sat(new_balance[fee_payer], commit_fee))
+		splice_abort(peer, NULL,
+			     "Channel opener balance %s would not cover"
+			     " the commitment fee %s",
+			     fmt_amount_msat(tmpctx, new_balance[fee_payer]),
+			     fmt_amount_sat(tmpctx, commit_fee));
+
+	/* If both to_local and to_remote would be trimmed, the commitment
+	 * transaction has no outputs (commit_tx() asserts it has one). */
+	if (!amount_msat_sub_sat(&opener_after_fee, new_balance[fee_payer],
+				 commit_fee))
+		opener_after_fee = AMOUNT_MSAT(0);
+	if (amount_msat_less_sat(opener_after_fee, dust_limit)
+	    && amount_msat_less_sat(new_balance[other], dust_limit))
+		splice_abort(peer, NULL,
+			     "Channel opener balance %s after the commitment"
+			     " fee and the other balance %s would both be"
+			     " below the dust limit %s",
+			     fmt_amount_msat(tmpctx, opener_after_fee),
+			     fmt_amount_msat(tmpctx, new_balance[other]),
+			     fmt_amount_sat(tmpctx, dust_limit));
+
 	if (!amount_msat_to_sat(&funding_amount_res, funding_amount)) {
 		status_failed(STATUS_FAIL_INTERNAL_ERROR,
 			      "splice error: msat of total funding %s should"
@@ -4125,6 +4198,25 @@ static struct amount_sat check_balances(struct peer *peer,
 
 	check_splice_reserves(peer, opener, psbt, chan_output_index,
 			      funding_amount_res);
+
+	/* The spec doesn't limit a splice's capacity.  We don't propose a large
+	 * channel to a peer which doesn't offer support, but accept one it
+	 * proposes if we support them, whatever it offers.  A splice which
+	 * doesn't grow the channel is always OK. */
+	if (opener)
+		large_ok = peer->channel->option_wumbo;
+	else
+		large_ok = feature_offered(peer->our_features->bits[INIT_FEATURE],
+					   OPT_LARGE_CHANNELS);
+	max_funding = large_ok
+		|| !amount_sat_greater(funding_amount_res,
+				       peer->channel->funding_sats)
+		? chainparams->max_supply : chainparams->max_funding;
+	if (amount_sat_greater(funding_amount_res, max_funding))
+		splice_abort(peer, NULL,
+			     "Splice channel capacity %s exceeds maximum %s",
+			     fmt_amount_sat(tmpctx, funding_amount_res),
+			     fmt_amount_sat(tmpctx, max_funding));
 
 	return funding_amount_res;
 }

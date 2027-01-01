@@ -996,7 +996,8 @@ static void handle_splice_confirmed_signed(struct lightningd *ld,
 	    && channel->state != CHANNELD_SHUTTING_DOWN) {
 		log_debug(channel->log,
 			  "Would broadcast splice, but state %s"
-			  " isn't CHANNELD_AWAITING_SPLICE",
+			  " isn't CHANNELD_AWAITING_SPLICE or"
+			  " CHANNELD_SHUTTING_DOWN",
 			  channel_state_name(channel));
 		return;
 	}

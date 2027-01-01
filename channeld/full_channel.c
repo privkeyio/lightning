@@ -1369,7 +1369,8 @@ bool htlc_dust_ok(const struct channel *channel,
 		total_dusted);
 }
 
-bool can_opener_afford_feerate(const struct channel *channel, u32 feerate_per_kw)
+bool can_opener_afford_feerate(const struct channel *channel, u32 feerate_per_kw,
+			       const struct htlc **ignore)
 {
 	struct amount_sat needed, fee, reserve;
 	struct amount_sat dust_limit = channel->config[!channel->opener].dust_limit;
@@ -1395,6 +1396,10 @@ bool can_opener_afford_feerate(const struct channel *channel, u32 feerate_per_kw
 						  option_anchors_zero_fee_htlc_tx,
 						  !channel->opener)
 			- commit_tx_num_untrimmed(removing, feerate_per_kw, dust_limit,
+						  option_anchor_outputs,
+						  option_anchors_zero_fee_htlc_tx,
+						  !channel->opener)
+			- commit_tx_num_untrimmed(ignore, feerate_per_kw, dust_limit,
 						  option_anchor_outputs,
 						  option_anchors_zero_fee_htlc_tx,
 						  !channel->opener);
@@ -1460,7 +1465,7 @@ bool can_opener_afford_feerate(const struct channel *channel, u32 feerate_per_kw
 
 bool channel_update_feerate(struct channel *channel, u32 feerate_per_kw)
 {
-	if (!can_opener_afford_feerate(channel, feerate_per_kw))
+	if (!can_opener_afford_feerate(channel, feerate_per_kw, NULL))
 		return false;
 
 	/* BOLT #2:

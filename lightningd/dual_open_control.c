@@ -174,6 +174,7 @@ void json_add_unsaved_channel(struct command *cmd,
 }
 
 struct rbf_channel_payload {
+	struct lightningd *ld;
 	struct subd *dualopend;
 	struct channel *channel;
 	struct node_id peer_id;
@@ -249,6 +250,7 @@ static void rbf_channel_hook_serialize(struct rbf_channel_payload *payload,
   -> partially_signed_psbt
 */
 struct openchannel2_payload {
+	struct lightningd *ld;
 	struct subd *dualopend;
 	struct channel *channel;
 	struct node_id peer_id;
@@ -534,8 +536,12 @@ static void rbf_channel_hook_cb(struct rbf_channel_payload *payload STEALS)
 
 	tal_steal(tmpctx, payload);
 
-	if (!dualopend)
+	/* Our daemon died, so the attempt is over: let plugins
+	 * (funder) release whatever they reserved for it. */
+	if (!dualopend) {
+		notify_channel_open_failed(payload->ld, &payload->channel_id);
 		return;
+	}
 
 	tal_del_destructor2(dualopend, rbf_channel_remove_dualopend, payload);
 
@@ -708,9 +714,12 @@ openchannel2_hook_cb(struct openchannel2_payload *payload STEALS)
 	u32 *our_shutdown_script_wallet_index;
 	u8 *msg;
 
-	/* Our daemon died! */
-	if (!dualopend)
+	/* Our daemon died, so the attempt is over: let plugins
+	 * (funder) release whatever they reserved for it. */
+	if (!dualopend) {
+		notify_channel_open_failed(payload->ld, &payload->channel_id);
 		return;
+	}
 
 	/* Free payload regardless of what happens next */
 	tal_steal(tmpctx, payload);
@@ -1284,6 +1293,24 @@ REGISTER_PLUGIN_HOOK(rbf_channel,
 		     rbf_channel_hook_cb,
 		     rbf_channel_hook_serialize,
 		     struct rbf_channel_payload *);
+
+static void unreserve_funding_inputs(struct lightningd *ld,
+				     const struct wally_psbt *psbt)
+{
+	for (size_t i = 0; i < psbt->num_inputs; i++) {
+		struct bitcoin_outpoint outpoint;
+		struct utxo *utxo;
+
+		wally_psbt_input_get_outpoint(&psbt->inputs[i], &outpoint);
+		utxo = wallet_utxo_get(tmpctx, ld->wallet, &outpoint);
+		if (!utxo || utxo->status != OUTPUT_STATE_RESERVED)
+			continue;
+
+		wallet_unreserve_utxo(ld->wallet, utxo,
+				      get_block_height(ld->topology),
+				      utxo->reserved_til);
+	}
+}
 
 static bool feerate_satisfied(struct wally_psbt *psbt,
 			      u32 funding_feerate)
@@ -2040,8 +2067,6 @@ static void handle_peer_tx_sigs_sent(struct subd *dualopend,
 	 * Note this only happens if we're the only input-er */
 	if (psbt_finalize(inflight->funding_psbt) &&
 	    !inflight->tx_broadcast) {
-		inflight->tx_broadcast = true;
-
 		wtx = psbt_final_tx(tmpctx, inflight->funding_psbt);
 		if (!wtx) {
 			channel_internal_error(channel,
@@ -2074,6 +2099,9 @@ static void handle_peer_tx_sigs_sent(struct subd *dualopend,
 					       fmt_wally_psbt(tmpctx,
 							      inflight->funding_psbt));
 
+			unreserve_funding_inputs(dualopend->ld,
+						 inflight->funding_psbt);
+
 			/* Notify the peer we're failing */
 			subd_send_msg(dualopend,
 				      take(towire_dualopend_fail(NULL, errmsg)));
@@ -2082,6 +2110,7 @@ static void handle_peer_tx_sigs_sent(struct subd *dualopend,
 
 		/* Saves the now finalized version of the psbt */
 		wallet_inflight_save(dualopend->ld->wallet, inflight);
+		inflight->tx_broadcast = true;
 		send_funding_tx(channel, take(wtx));
 
 		sigs_exchanged(channel);
@@ -2250,6 +2279,7 @@ static void rbf_got_offer(struct subd *dualopend, const u8 *msg)
 	channel = dualopend->channel;
 
 	payload = tal(dualopend, struct rbf_channel_payload);
+	payload->ld = dualopend->ld;
 	payload->dualopend = dualopend;
 	payload->channel = channel;
 
@@ -2317,6 +2347,16 @@ static void rbf_got_offer(struct subd *dualopend, const u8 *msg)
 	else
 		payload->channel_max = chainparams->max_funding;
 
+	if (amount_sat_greater(payload->their_proposed_funding,
+			       payload->channel_max)) {
+		subd_send_msg(dualopend,
+			      take(towire_dualopend_fail(NULL,
+					"Error. Proposed funding"
+					" too large")));
+		tal_free(payload);
+		return;
+	}
+
 	tal_add_destructor2(dualopend, rbf_channel_remove_dualopend, payload);
 	plugin_hook_call_rbf_channel(dualopend->ld, NULL, payload);
 }
@@ -2335,6 +2375,7 @@ static void accepter_got_offer(struct subd *dualopend,
 	}
 
 	payload = tal(dualopend, struct openchannel2_payload);
+	payload->ld = dualopend->ld;
 	payload->dualopend = dualopend;
 	payload->channel = channel;
 	payload->psbt = NULL;
@@ -2441,8 +2482,6 @@ static void handle_peer_tx_sigs_msg(struct subd *dualopend,
 	if (psbt_finalize(cast_const(struct wally_psbt *,
 			  inflight->funding_psbt))
 	    && !inflight->tx_broadcast) {
-		inflight->tx_broadcast = true;
-
 		/* Saves the now finalized version of the psbt */
 		wallet_inflight_save(ld->wallet, inflight);
 		wtx = psbt_final_tx(tmpctx, inflight->funding_psbt);
@@ -2477,11 +2516,14 @@ static void handle_peer_tx_sigs_msg(struct subd *dualopend,
 					       fmt_wally_psbt(tmpctx,
 							      inflight->funding_psbt));
 
+			unreserve_funding_inputs(ld, inflight->funding_psbt);
+
 			/* Notify the peer we're failing */
 			subd_send_msg(dualopend,
 				      take(towire_dualopend_fail(NULL, errmsg)));
 			return;
 		}
+		inflight->tx_broadcast = true;
 		send_funding_tx(channel, take(wtx));
 
 		sigs_exchanged(channel);
@@ -3183,7 +3225,7 @@ static void validate_input_unspent(struct bitcoind *bitcoind,
 		pv->next_index = i + 1;
 
 		/* Confirm input is in a block */
-		bitcoind_getutxout(pv, pv->channel->owner->ld->topology->bitcoind,
+		bitcoind_getutxout(pv, pv->channel->peer->ld->topology->bitcoind,
 				   &outpoint,
 				   validate_input_unspent,
 				   pv);
@@ -3193,22 +3235,43 @@ static void validate_input_unspent(struct bitcoind *bitcoind,
 	pv->success(pv);
 }
 
+static void destroy_openchannel_validator(struct psbt_validator *pv)
+{
+	/* dualopend went away before validation finished */
+	if (pv->cmd)
+		was_pending(command_fail(pv->cmd, FUNDING_PEER_NOT_CONNECTED,
+					 "Peer disconnected while validating"
+					 " inputs"));
+}
+
 static void openchannel_update_valid_psbt(struct psbt_validator *pv)
 {
-	u8 *msg;
-	assert(pv->cmd);
-	pv->channel->open_attempt->cmd = pv->cmd;
+	struct command *cmd = pv->cmd;
+	struct channel *channel = pv->channel;
 
-	msg = towire_dualopend_psbt_updated(NULL, pv->psbt);
-	subd_send_msg(pv->channel->owner, take(msg));
+	assert(cmd);
+	pv->cmd = NULL;
+
+	if (!channel->open_attempt) {
+		was_pending(command_fail(cmd, FUNDING_STATE_INVALID,
+					 "Channel open not in progress"));
+	} else {
+		channel->open_attempt->cmd = cmd;
+		subd_send_msg(channel->owner,
+			      take(towire_dualopend_psbt_updated(NULL,
+								 pv->psbt)));
+	}
+	tal_free(pv);
 }
 
 static void openchannel_invalid_psbt(struct psbt_validator *pv, const char *err_msg)
 {
-	assert(pv->cmd);
-	was_pending(command_fail(pv->cmd,
-				 FUNDING_PSBT_INVALID,
-				 "%s", err_msg));
+	struct command *cmd = pv->cmd;
+
+	assert(cmd);
+	pv->cmd = NULL;
+	was_pending(command_fail(cmd, FUNDING_PSBT_INVALID, "%s", err_msg));
+	tal_free(pv);
 }
 
 static struct channel_inflight *find_inprogress_inflight(struct channel *channel,
@@ -3336,7 +3399,7 @@ static struct command_result *json_openchannel_update(struct command *cmd,
 
 	/* Set up the psbt-validator, we only validate in the
 	 * case of requiring confirmations */
-	pv = tal(cmd, struct psbt_validator);
+	pv = tal(channel->owner, struct psbt_validator);
 	pv->cmd = cmd;
 	pv->channel = channel;
 	pv->next_index = 0;
@@ -3344,6 +3407,7 @@ static struct command_result *json_openchannel_update(struct command *cmd,
 	pv->role_to_validate = TX_INITIATOR;
 	pv->success = openchannel_update_valid_psbt;
 	pv->invalid_input = openchannel_invalid_psbt;
+	tal_add_destructor(pv, destroy_openchannel_validator);
 
 	if (channel->req_confirmed_ins[REMOTE]) {
 		/* We might fail/terminate in validate's first call,
@@ -3664,30 +3728,17 @@ static struct command_result *json_openchannel_init(struct command *cmd,
 
 static void psbt_request_valid(struct psbt_validator *pv)
 {
-	struct subd *dualopend = pv->channel->owner;
-
-	if (!dualopend)
-		goto done;
-
 	assert(!pv->cmd);
-	subd_send_msg(dualopend,
+	subd_send_msg(pv->channel->owner,
 		      take(towire_dualopend_validate_inputs_reply(NULL)));
-done:
 	tal_free(pv);
 }
 
 static void psbt_request_invalid(struct psbt_validator *pv, const char *err_msg)
 {
-	struct subd *dualopend = pv->channel->owner;
-
-	if (!dualopend)
-		goto done;
-
 	assert(!pv->cmd);
-	subd_send_msg(dualopend,
+	subd_send_msg(pv->channel->owner,
 		      take(towire_dualopend_fail(NULL, err_msg)));
-
-done:
 	tal_free(pv);
 }
 
@@ -3714,11 +3765,12 @@ static void handle_validate_inputs(struct subd *dualopend,
 				   const u8 *msg)
 {
 	struct psbt_validator *pv;
-	pv = tal(NULL, struct psbt_validator);
+	pv = tal(dualopend, struct psbt_validator);
 
 	if (!fromwire_dualopend_validate_inputs(pv, msg,
 						&pv->psbt,
 						&pv->role_to_validate)) {
+		tal_free(pv);
 		channel_internal_error(dualopend->channel,
 				       "Bad DUALOPEND_VALIDATE_INPUTS: %s",
 				       tal_hex(msg, msg));

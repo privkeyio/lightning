@@ -776,7 +776,7 @@ int main(int argc, const char *argv[])
 					500, &rhash, routing, NULL, NULL, NULL,
 					NULL, true)
 		       == CHANNEL_ERR_CHANNEL_CAPACITY_EXCEEDED);
-		assert(!can_opener_afford_feerate(c, feerate));
+		assert(!can_opener_afford_feerate(c, feerate, NULL));
 
 		/* The floor never applies to the peer: it would keep
 		 * 1,300,000 sat. */
@@ -785,7 +785,7 @@ int main(int argc, const char *argv[])
 					NULL, true)
 		       == CHANNEL_ERR_ADD_OK);
 		c->earlier_reserves_floor = false;
-		assert(can_opener_afford_feerate(c, feerate));
+		assert(can_opener_afford_feerate(c, feerate, NULL));
 		assert(channel_add_htlc(c, LOCAL, 1, AMOUNT_MSAT(1000000),
 					500, &rhash, routing, NULL, NULL, NULL,
 					NULL, true)
@@ -805,13 +805,38 @@ int main(int argc, const char *argv[])
 				     &remote_funding_pubkey,
 				     take(channel_type_static_remotekey(NULL)),
 				     false, REMOTE);
-		assert(!can_opener_afford_feerate(c, feerate));
+		assert(!can_opener_afford_feerate(c, feerate, NULL));
 		c->earlier_reserves = tal_arr(c, struct amount_sat, NUM_SIDES);
 		c->earlier_reserves[LOCAL] = AMOUNT_SAT(1000000);
 		c->earlier_reserves[REMOTE] = AMOUNT_SAT(1000000);
-		assert(can_opener_afford_feerate(c, feerate));
+		assert(can_opener_afford_feerate(c, feerate, NULL));
 		c->earlier_reserves_floor = true;
-		assert(can_opener_afford_feerate(c, feerate));
+		assert(can_opener_afford_feerate(c, feerate, NULL));
+
+		/* Our HTLC costs it another 2,580 sat, unless we ignore that. */
+		{
+			const struct htlc **ours = tal_arr(tmpctx, const struct htlc *, 0);
+
+			c->earlier_reserves = tal_free(c->earlier_reserves);
+			c->config[LOCAL].channel_reserve = AMOUNT_SAT(1000000);
+			assert(channel_add_htlc(c, LOCAL, 0, AMOUNT_MSAT(1000000000),
+						500, &rhash, routing, NULL, NULL, NULL,
+						NULL, true)
+			       == CHANNEL_ERR_ADD_OK);
+			assert(channel_sending_commit(c, NULL));
+			assert(channel_rcvd_revoke_and_ack(c, NULL));
+			assert(channel_rcvd_commit(c, &ours));
+			assert(tal_count(ours) == 1);
+			assert(ours[0]->state == RCVD_ADD_ACK_COMMIT);
+
+			c->config[LOCAL].channel_reserve = AMOUNT_SAT(2988000);
+			assert(!can_opener_afford_feerate(c, feerate, NULL));
+			assert(can_opener_afford_feerate(c, feerate, ours));
+
+			/* It still can't be short on its own account. */
+			c->config[LOCAL].channel_reserve = AMOUNT_SAT(2989200);
+			assert(!can_opener_afford_feerate(c, feerate, ours));
+		}
 	}
 
 	common_shutdown();
