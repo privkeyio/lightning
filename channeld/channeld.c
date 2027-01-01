@@ -4199,7 +4199,7 @@ static struct amount_sat check_balances(struct peer *peer,
 	check_splice_reserves(peer, opener, psbt, chan_output_index,
 			      funding_amount_res);
 
-	/* BOLT 2 doesn't limit a splice's capacity.  We don't propose a large
+	/* The spec doesn't limit a splice's capacity.  We don't propose a large
 	 * channel to a peer which doesn't offer support, but accept one it
 	 * proposes if we support them, whatever it offers.  A splice which
 	 * doesn't grow the channel is always OK. */
