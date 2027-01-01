@@ -1,5 +1,5 @@
 from fixtures import *  # noqa: F401,F403
-from pyln.client import LightningRpc, RpcError
+from pyln.client import LightningRpc, Millisatoshi, RpcError
 from pyln.testing.utils import EXPERIMENTAL_DUAL_FUND, SLOW_MACHINE, VALGRIND
 import os
 import re
@@ -3557,3 +3557,46 @@ def test_splice_reorg_after_close(node_factory, bitcoind):
     sweep = l1.mine_txid_or_rbf(sweep)
     sync_blockheight(bitcoind, [l1])
     assert [o['status'] for o in l1.rpc.listfunds()['outputs'] if o['txid'] == sweep] == ['confirmed']
+
+
+@pytest.mark.openchannel('v1')
+@pytest.mark.openchannel('v2')
+@unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
+def test_splice_large_channel(node_factory, bitcoind):
+    """Growing a channel past 2^24 sats needs support from the accepter only,
+    and a splice which doesn't grow the channel is never too large."""
+    l1, l2 = node_factory.line_graph(2, fundamount=16000000, wait_for_announce=True,
+                                     opts=[{}, {'dev-force-features': '-19'}])
+    l1.fundwallet(10**7)
+    l2.fundwallet(10**7)
+    chan_id = l1.get_channel_id(l2)
+
+    def capacity(n):
+        return only_one(n.rpc.listpeerchannels()['channels'])['total_msat']
+
+    def confirm_splice(txid, size):
+        bitcoind.generate_block(6, wait_for_mempool=txid)
+        wait_for(lambda: all(only_one(n.rpc.listpeerchannels()['channels'])['state'] == 'CHANNELD_NORMAL'
+                             and capacity(n) == size for n in (l1, l2)))
+
+    # l2 doesn't support large channels, so l1 can't grow it past the limit.
+    with pytest.raises(RpcError, match='exceeds maximum 16777215sat'):
+        l1.rpc.splicein(chan_id, "2000000")
+    l1.daemon.wait_for_log('We are initiating tx_abort for reason: Splice channel capacity 18000000sat exceeds maximum')
+    for n in (l1, l2):
+        n.daemon.wait_for_log('Restarting channeld after tx_abort on CHANNELD_NORMAL channel')
+        assert capacity(n) == Millisatoshi(16000000000)
+
+    # l1 does, so l2 can.
+    confirm_splice(l2.rpc.splicein(chan_id, "2000000")['txid'], Millisatoshi(18000000000))
+
+    # Either side can take funds out, though it stays above the limit.
+    for n in (l1, l2):
+        before = capacity(l1)
+        txid = n.rpc.spliceout(chan_id, "100000")['txid']
+        bitcoind.generate_block(6, wait_for_mempool=txid)
+        wait_for(lambda: all(only_one(m.rpc.listpeerchannels()['channels'])['state'] == 'CHANNELD_NORMAL'
+                             and capacity(m) < before for m in (l1, l2)))
+        assert capacity(l1) == capacity(l2) > Millisatoshi(16777215000)
+
+    l1.rpc.pay(l2.rpc.invoice(10**6, 'after', 'after')['bolt11'])

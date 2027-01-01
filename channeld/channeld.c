@@ -3848,7 +3848,7 @@ static struct amount_sat check_balances(struct peer *peer,
 	struct amount_msat opener_after_fee;
 	struct htlc_map_iter it;
 	const struct htlc *htlc;
-	bool opener = our_role == TX_INITIATOR;
+	bool opener = our_role == TX_INITIATOR, large_ok;
 	u8 *msg;
 
 	/* The channel funds less any pending htlcs */
@@ -4199,8 +4199,18 @@ static struct amount_sat check_balances(struct peer *peer,
 	check_splice_reserves(peer, opener, psbt, chan_output_index,
 			      funding_amount_res);
 
-	/* Same limit as max_channel_funding() applies when opening */
-	max_funding = peer->channel->option_wumbo
+	/* BOLT 2 doesn't limit a splice's capacity.  We don't propose a large
+	 * channel to a peer which doesn't offer support, but accept one it
+	 * proposes if we support them, whatever it offers.  A splice which
+	 * doesn't grow the channel is always OK. */
+	if (opener)
+		large_ok = peer->channel->option_wumbo;
+	else
+		large_ok = feature_offered(peer->our_features->bits[INIT_FEATURE],
+					   OPT_LARGE_CHANNELS);
+	max_funding = large_ok
+		|| !amount_sat_greater(funding_amount_res,
+				       peer->channel->funding_sats)
 		? chainparams->max_supply : chainparams->max_funding;
 	if (amount_sat_greater(funding_amount_res, max_funding))
 		splice_abort(peer, NULL,
