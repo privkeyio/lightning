@@ -2496,13 +2496,6 @@ static struct commitsig_info *handle_peer_commit_sig(struct peer *peer,
 				local_index,
 				fmt_bitcoin_outpoint(tmpctx, &outpoint));
 
-	/* Set the commit_sig on the commitment tx psbt */
-	if (!psbt_input_set_signature(txs[0]->psbt, 0,
-				      &remote_funding,
-				      &commit_sig))
-		status_failed(STATUS_FAIL_INTERNAL_ERROR,
-			      "Unable to set signature internally");
-
 	if (!derive_simple_key(&peer->channel->basepoints[REMOTE].htlc,
 			       local_per_commit, &remote_htlckey))
 		status_failed(STATUS_FAIL_INTERNAL_ERROR,
@@ -2542,6 +2535,13 @@ static struct commitsig_info *handle_peer_commit_sig(struct peer *peer,
 				 	: "N/A",
 				 tal_count(peer->splice_state->inflights));
 	}
+
+	/* Set the commit_sig on the commitment tx psbt */
+	if (!psbt_input_set_signature(txs[0]->psbt, 0,
+				      &remote_funding,
+				      &commit_sig))
+		status_failed(STATUS_FAIL_INTERNAL_ERROR,
+			      "Unable to set signature internally");
 
 	/* BOLT #2:
 	 *
