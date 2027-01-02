@@ -489,6 +489,9 @@ const u8 *psbt_input_get_witscript(const tal_t *ctx,
 	u8 *witscript;
 	if (wally_psbt_get_input_witness_script_len(psbt, in, &witscript_len) != WALLY_OK)
 		abort();
+	/* libwally won't copy out an empty script */
+	if (witscript_len == 0)
+		return NULL;
 	witscript = tal_arr(ctx, u8, witscript_len);
 	if (wally_psbt_get_input_witness_script(psbt, in, witscript, witscript_len, &written_len) != WALLY_OK)
 		abort();

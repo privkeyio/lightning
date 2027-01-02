@@ -44,6 +44,7 @@ int main(int argc, char *argv[])
 	assert(final_scriptsig->value_len > 0);
 	assert(tx2->psbt->inputs[0].final_witness != NULL);
 	audit_psbt(tx2->psbt, tx2->psbt);
+	assert(!psbt_input_get_witscript(tmpctx, tx2->psbt, 0));
 
 	common_shutdown();
 	return 0;
