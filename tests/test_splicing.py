@@ -2340,6 +2340,8 @@ def peer_splices_in(peer, node, chan_id, bitcoind):
     txid = peer.rpc.splicein(chan_id, "100000")['txid']
     peer.daemon.wait_for_log(r'CHANNELD_NORMAL to CHANNELD_AWAITING_SPLICE')
     node.daemon.wait_for_log(r'CHANNELD_NORMAL to CHANNELD_AWAITING_SPLICE')
+    # peer signs second, so can broadcast before node has its signatures.
+    node.daemon.wait_for_log(r'Broadcasting splice tx')
     wait_for(lambda: txid in bitcoind.rpc.getrawmempool())
     return txid
 
