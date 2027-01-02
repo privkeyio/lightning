@@ -629,8 +629,8 @@ static struct wally_tx *pull_wtx(const tal_t *ctx,
 	return wtx;
 }
 
-struct bitcoin_tx *pull_bitcoin_tx_only(const tal_t *ctx, const u8 **cursor,
-					size_t *max)
+static struct bitcoin_tx *pull_tx_no_psbt(const tal_t *ctx, const u8 **cursor,
+					  size_t *max)
 {
 	struct bitcoin_tx *tx = tal(ctx, struct bitcoin_tx);
 	tx->wtx = pull_wtx(tx, cursor, max);
@@ -644,10 +644,26 @@ struct bitcoin_tx *pull_bitcoin_tx_only(const tal_t *ctx, const u8 **cursor,
 	return tx;
 }
 
+struct bitcoin_tx *pull_bitcoin_tx_only(const tal_t *ctx, const u8 **cursor,
+					size_t *max)
+{
+	struct bitcoin_tx *tx = pull_tx_no_psbt(ctx, cursor, max);
+
+	/* libwally parses these, but won't serialize them, so we couldn't
+	 * even calculate the txid. */
+	if (tx && (tx->wtx->num_inputs == 0 || tx->wtx->num_outputs == 0)) {
+		fromwire_fail(cursor, max);
+		return tal_free(tx);
+	}
+	return tx;
+}
+
+/* Old databases can contain commitment txs with no outputs: see
+ * invalid_last_tx(). */
 struct bitcoin_tx *pull_bitcoin_tx(const tal_t *ctx, const u8 **cursor,
 				   size_t *max)
 {
-	struct bitcoin_tx *tx = pull_bitcoin_tx_only(ctx, cursor, max);
+	struct bitcoin_tx *tx = pull_tx_no_psbt(ctx, cursor, max);
 	if (tx) {
 		tx->psbt = new_psbt(tx, tx->wtx);
 		if (!tx->psbt)

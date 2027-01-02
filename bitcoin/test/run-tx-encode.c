@@ -5,6 +5,7 @@
 #include <bitcoin/signature.c>
 #include <bitcoin/tx.c>
 #include <bitcoin/varint.c>
+#include <ccan/array_size/array_size.h>
 #include <ccan/str/hex/hex.h>
 #include <common/setup.h>
 #include <common/utils.h>
@@ -20,6 +21,24 @@ const char extended_tx[] =
     "f2abf9e9cf238c66533af93f23937eae8ac01fb6f105a00ab71dbefb9637dc9502205c1ac7"
     "45829b3f6889607961f5d817dfa0c8f52bdda12e837c4f7b162f6db8a701210204096eb817"
     "f7efb414ef4d3d8be39dd04374256d3b054a322d4a6ee22736d03b00000000";
+
+/* libwally parses these, but refuses to serialize them (e.g. for the txid) */
+static const char *unserializable_txs[] = {
+	/* Coinbase-style input, no outputs */
+	"02000000" "01"
+	"0000000000000000000000000000000000000000000000000000000000000000"
+	"ffffffff" "00" "ffffffff"
+	"00" "00000000",
+	/* Ordinary input, no outputs */
+	"02000000" "01"
+	"1111111111111111111111111111111111111111111111111111111111111111"
+	"00000000" "00" "ffffffff"
+	"00" "00000000",
+	/* Segwit marker, no inputs, one output */
+	"02000000" "0001" "00"
+	"01" "e803000000000000" "00"
+	"00000000",
+};
 
 static void hexeq(const void *p, size_t len, const char *hex)
 {
@@ -75,6 +94,27 @@ int main(int argc, const char *argv[])
 	      "3b");
 
 	tal_free(tx);
+
+	for (size_t i = 0; i < ARRAY_SIZE(unserializable_txs); i++) {
+		const u8 *bytes = tal_hexdata(tmpctx, unserializable_txs[i],
+					      strlen(unserializable_txs[i]));
+		const u8 *cursor = bytes;
+		size_t max = tal_bytelen(bytes);
+		struct bitcoin_txid txid;
+
+		tx = pull_bitcoin_tx_only(tmpctx, &cursor, &max);
+		if (tx)
+			bitcoin_txid(tx, &txid);
+		assert(!tx);
+		assert(!cursor);
+	}
+
+	/* But we can still load one with no outputs from an old database */
+	tx = bitcoin_tx_from_hex(tmpctx, unserializable_txs[1],
+				 strlen(unserializable_txs[1]));
+	assert(tx);
+	assert(tx->wtx->num_outputs == 0);
+
 	common_shutdown();
 	return 0;
 }
