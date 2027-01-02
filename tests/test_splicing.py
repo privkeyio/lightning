@@ -3563,7 +3563,7 @@ def test_splice_reorg_after_close(node_factory, bitcoind):
 @pytest.mark.openchannel('v2')
 @unittest.skipIf(TEST_NETWORK != 'regtest', 'elementsd doesnt yet support PSBT features we need')
 def test_splice_large_channel(node_factory, bitcoind):
-    """Growing a channel past 2^24 sats needs support from the accepter only,
+    """Growing a channel to 2^24 sats or more needs support from the accepter only,
     and a splice which doesn't grow the channel is never too large."""
     l1, l2 = node_factory.line_graph(2, fundamount=16000000, wait_for_announce=True,
                                      opts=[{}, {'dev-force-features': '-19'}])
@@ -3581,14 +3581,17 @@ def test_splice_large_channel(node_factory, bitcoind):
 
     # l2 doesn't support large channels, so l1 can't grow it past the limit.
     with pytest.raises(RpcError, match='exceeds maximum 16777215sat'):
-        l1.rpc.splicein(chan_id, "2000000")
-    l1.daemon.wait_for_log('We are initiating tx_abort for reason: Splice channel capacity 18000000sat exceeds maximum')
+        l1.rpc.splicein(chan_id, "777216")
+    l1.daemon.wait_for_log('We are initiating tx_abort for reason: Splice channel capacity 16777216sat exceeds maximum')
     for n in (l1, l2):
         n.daemon.wait_for_log('Restarting channeld after tx_abort on CHANNELD_NORMAL channel')
         assert capacity(n) == Millisatoshi(16000000000)
 
-    # l1 does, so l2 can.
-    confirm_splice(l2.rpc.splicein(chan_id, "2000000")['txid'], Millisatoshi(18000000000))
+    # l1 can still grow the channel to exactly the limit.
+    confirm_splice(l1.rpc.splicein(chan_id, "777215")['txid'], Millisatoshi(16777215000))
+
+    # l1 supports large channels, so l2 can grow it to 18,000,000 sat.
+    confirm_splice(l2.rpc.splicein(chan_id, "1222785")['txid'], Millisatoshi(18000000000))
 
     # Either side can take funds out, though it stays above the limit.
     for n in (l1, l2):
