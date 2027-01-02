@@ -744,7 +744,8 @@ openchannel_hook_final(struct openchannel_hook_payload *payload STEALS)
 						      "`open_channel` from "
 						      "peer");
 		uc->got_offer = true;
-	}
+	} else
+		uc->independent_secrets = false;
 
 	/* Determine the wallet index for our_upfront_shutdown_script,
 	 * NULL if not found. */
@@ -869,6 +870,7 @@ static void opening_got_offer(struct subd *openingd,
 			      struct uncommitted_channel *uc)
 {
 	struct openchannel_hook_payload *payload;
+	const char *errmsg;
 
 	payload = tal(openingd, struct openchannel_hook_payload);
 	payload->openingd = openingd;
@@ -894,6 +896,21 @@ static void opening_got_offer(struct subd *openingd,
 		return;
 	}
 
+	errmsg = dev_independent_secrets_refused(openingd->ld,
+						 payload->channel_type);
+	if (!errmsg)
+		errmsg = independent_secrets_peer_refused(openingd->ld,
+							  uc->peer, NULL,
+							  payload->channel_type);
+	if (errmsg) {
+		subd_send_msg(openingd,
+			      take(towire_openingd_got_offer_reply(NULL, errmsg,
+								   NULL, NULL,
+								   NULL, 0)));
+		tal_free(payload);
+		return;
+	}
+
 	/* Don't allow opening if we don't know any fees; even if
 	 * ignore-feerates is set. */
 	if (unknown_feerates(openingd->ld->topology)) {
@@ -904,6 +921,10 @@ static void opening_got_offer(struct subd *openingd,
 		return;
 	}
 
+	/* Count it from now, so another open from the peer meanwhile sees
+	 * it. */
+	uc->independent_secrets = channel_type_has(payload->channel_type,
+						   OPT_INDEPENDENT_SECRETS);
 	tal_add_destructor2(openingd, openchannel_payload_remove_openingd, payload);
 	plugin_hook_call_openchannel(openingd->ld, NULL, payload);
 }
@@ -1310,6 +1331,7 @@ static struct command_result *json_fundchannel_start(struct command *cmd,
 	u32 *upfront_shutdown_script_wallet_index;
 	struct channel_id tmp_channel_id;
 	struct channel_type *ctype;
+	const char *err;
 
 	fc->cmd = cmd;
 	fc->cancels = tal_arr(fc, struct command *, 0);
@@ -1454,13 +1476,30 @@ static struct command_result *json_fundchannel_start(struct command *cmd,
 		}
 	}
 
-	if (command_check_only(cmd))
-		return command_check_done(cmd);
-
 	/* Now we know the peer, we can derive the channel type to ask for */
 	if (!fc->channel_type)
 		fc->channel_type = desired_channel_type(fc, cmd->ld->our_features,
 							peer->their_features);
+	/* option_independent_secrets changes which secrets we accept, not
+	 * the commitment, so it joins a type the caller named whenever both
+	 * of us have it. */
+	else if (feature_negotiated(cmd->ld->our_features,
+				    peer->their_features,
+				    OPT_INDEPENDENT_SECRETS))
+		channel_type_set_independent_secrets(fc->channel_type);
+
+	err = independent_secrets_unnegotiated(cmd->ld, peer,
+					       fc->channel_type);
+	if (err)
+		return command_fail(cmd, JSONRPC2_INVALID_PARAMS, "%s", err);
+
+	err = dev_independent_secrets_refused(cmd->ld, fc->channel_type);
+	if (err)
+		return command_fail(cmd, JSONRPC2_INVALID_PARAMS, "%s", err);
+
+	/* After the refusal above, so `check` reports it too. */
+	if (command_check_only(cmd))
+		return command_check_done(cmd);
 
 	fc->push = push_msat ? *push_msat : AMOUNT_MSAT(0);
 	fc->channel_flags = OUR_CHANNEL_FLAGS;

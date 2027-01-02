@@ -5,6 +5,7 @@
 #include <channeld/channeld_wiregen.h>
 #include <common/amount.h>
 #include <common/blinding.h>
+#include <common/clock_time.h>
 #include <common/ecdh.h>
 #include <common/json_command.h>
 #include <common/json_parse.h>
@@ -13,6 +14,7 @@
 #include <common/timeout.h>
 #include <db/exec.h>
 #include <lightningd/channel.h>
+#include <lightningd/closing_control.h>
 #include <lightningd/coin_mvts.h>
 #include <lightningd/notification.h>
 #include <lightningd/peer_htlcs.h>
@@ -2695,6 +2697,291 @@ REGISTER_PLUGIN_HOOK(commitment_revocation,
 		     commitment_revocation_hook_serialize,
 		     struct commitment_revocation_payload *);
 
+/* Why we start the mutual close at max_independent_secrets, or over
+ * max_independent_secrets_channels_total, in its state change. */
+static const char independent_secrets_close_reason[]
+	= "Reached max-independent-secrets";
+static const char independent_secrets_total_close_reason[]
+	= "Over max-independent-secrets-channels-total";
+
+/* The limit we close @channel for, in logs. */
+static const char *independent_secrets_limit(const struct channel *channel)
+{
+	return channel->independent_secrets_over_total
+		? "max-independent-secrets-channels-total"
+		: "max-independent-secrets";
+}
+
+/* The mutual close we started at max_independent_secrets hasn't finished:
+ * a peer could leave it there for ever, so we close unilaterally, as `close`
+ * does when its timeout runs out. */
+static void independent_secrets_close_timeout(struct channel *channel)
+{
+	channel->independent_secrets_close_timer = NULL;
+	if (channel->state != CHANNELD_SHUTTING_DOWN
+	    && channel->state != CLOSINGD_SIGEXCHANGE)
+		return;
+
+	log_unusual(channel->log,
+		    "The mutual close started at %s"
+		    " hasn't finished in %u seconds: closing the channel"
+		    " unilaterally",
+		    independent_secrets_limit(channel),
+		    channel->peer->ld->dev_independent_secrets_close_timeout);
+	channel_fail_permanent(channel, REASON_LOCAL,
+			       "Mutual close at %s timed out",
+			       independent_secrets_limit(channel));
+}
+
+static void arm_independent_secrets_close_timer(struct channel *channel,
+						u64 seconds)
+{
+	struct lightningd *ld = channel->peer->ld;
+
+	tal_free(channel->independent_secrets_close_timer);
+	channel->independent_secrets_close_timer
+		= new_reltimer(ld->timers, channel, time_from_sec(seconds),
+			       independent_secrets_close_timeout, channel);
+}
+
+void independent_secrets_arm_close_timers(struct lightningd *ld)
+{
+	struct peer *peer;
+	struct peer_node_id_map_iter it;
+	struct channel *channel;
+
+	for (peer = peer_node_id_map_first(ld->peers, &it);
+	     peer;
+	     peer = peer_node_id_map_next(ld->peers, &it)) {
+		list_for_each(&peer->channels, channel, list) {
+			u64 timeout = ld->dev_independent_secrets_close_timeout;
+			/* A peer gets at least this long to reconnect and
+			 * finish the close after we start: we may have been
+			 * down for longer than the whole timeout. */
+			u64 grace = timeout / 10 < 600 ? timeout / 10 : 600;
+			u64 elapsed = 0, left, now;
+
+			/* Only a close which is still under way, and which we
+			 * started at the cap: we saved when. */
+			if (channel->state != CHANNELD_SHUTTING_DOWN
+			    && channel->state != CLOSINGD_SIGEXCHANGE)
+				continue;
+			if (channel->independent_secrets_close_started == 0)
+				continue;
+
+			/* It has whatever is left of its time since then.  A
+			 * clock which has gone back counts as no time. */
+			now = clock_time().ts.tv_sec;
+			if (now > channel->independent_secrets_close_started)
+				elapsed = now - channel->independent_secrets_close_started;
+			left = elapsed < timeout ? timeout - elapsed : 0;
+			if (left < grace)
+				left = grace;
+			if (left == 0)
+				left = 1;
+			channel->independent_secrets_close_tried = true;
+			log_info(channel->log,
+				 "The mutual close started at %s has %"PRIu64
+				 " seconds left",
+				 independent_secrets_limit(channel), left);
+			arm_independent_secrets_close_timer(channel, left);
+		}
+	}
+}
+
+/* On an option_independent_secrets channel the peer's secrets which don't
+ * fit a shachain cost us about 60 bytes each (116 in PostgreSQL), and
+ * there is no end to them while the channel is open.  So we warn at 90% of
+ * max_independent_secrets and start a mutual close when it is reached:
+ * after `shutdown` the peer only needs as many more as it takes to settle
+ * the HTLCs in flight, and if the close hasn't finished in time we close
+ * unilaterally.  A peer can also keep a closing channel updating (update_fee
+ * needs no HTLCs), so once it has made us store another 10% we close the
+ * channel unilaterally too.
+ *
+ * A channel which first stored secrets when other channels filled
+ * max_independent_secrets_channels_total (see channel_add_their_secret()) is
+ * closed the same way, from then, unless the total has room for it again
+ * before our close starts (the total raised, say).  Its 10% counts from
+ * where it was when we first came to close it, so a lease or a pending
+ * splice doesn't give it a second 10%, and applies even with
+ * max_independent_secrets 0, as 10% of the default limit.
+ *
+ * Without @backstop, it stops before that last part, so it never frees the
+ * channel. */
+static void independent_secrets_cap(struct channel *channel, bool backstop)
+{
+	struct lightningd *ld = channel->peer->ld;
+	u64 max = ld->max_independent_secrets;
+	u64 stored = channel_their_stored_secrets(channel);
+	u64 slack;
+	bool over_total = channel->independent_secrets_over_total;
+	const char *reached;
+	u64 from;
+
+	if (over_total
+	    && channel->independent_secrets_close_started == 0
+	    && !independent_secrets_total_full(channel)) {
+		log_info(channel->log,
+			 "max-independent-secrets-channels-total=%u has room"
+			 " for this channel now: not closing it after all",
+			 ld->max_independent_secrets_channels_total);
+		channel->independent_secrets_over_total = over_total = false;
+		wallet_independent_secrets_over_total_set(ld->wallet,
+							  channel->dbid, false);
+		/* Any backstop it had counts from max_independent_secrets
+		 * again, as for any channel. */
+		channel->independent_secrets_close_at = 0;
+		wallet_independent_secrets_close_at_set(ld->wallet,
+							channel->dbid, 0);
+	}
+
+	if (stored == 0 || (max == 0 && !over_total))
+		return;
+	if (max != 0)
+		slack = max / 10 ? max / 10 : 1;
+	else
+		slack = INDEPENDENT_SECRETS_DEFAULT_MAX / 10;
+
+	if (!over_total && stored < max) {
+		if (stored >= max - max / 10
+		    && !channel->independent_secrets_warned) {
+			log_unusual(channel->log,
+				    "Stored %"PRIu64" of the peer's"
+				    " per-commitment secrets: at"
+				    " max-independent-secrets=%"PRIu64
+				    " we will close the channel",
+				    stored, max);
+			channel->independent_secrets_warned = true;
+		}
+		return;
+	}
+
+	if (over_total)
+		reached = tal_fmt(tmpctx,
+				  "Over max-independent-secrets-channels-total=%u",
+				  ld->max_independent_secrets_channels_total);
+	else
+		reached = tal_fmt(tmpctx,
+				  "Reached max-independent-secrets=%"PRIu64,
+				  max);
+
+	/* Like `close`, we don't close a lease we sold before it expires.
+	 * The backstop below still applies: our funds stay locked until then
+	 * however the channel closes. */
+	if (channel->opener != LOCAL
+	    && get_block_height(ld->topology) < channel->lease_expiry) {
+		if (!channel->independent_secrets_lease_logged) {
+			log_unusual(channel->log,
+				    "%s, but the peer leased this channel until"
+				    " block %u: closing after that, or"
+				    " unilaterally if it has us store another"
+				    " %"PRIu64" first",
+				    reached, channel->lease_expiry, slack);
+			channel->independent_secrets_lease_logged = true;
+		}
+	} else if (channel->state == CHANNELD_AWAITING_SPLICE
+		   || (channel->state == CHANNELD_NORMAL
+		       && !list_empty(&channel->inflights))) {
+		/* `shutdown` isn't allowed while a splice is pending (BOLT 2),
+		 * so we start the close once it locks (see
+		 * handle_peer_splice_locked).  Nobody asked us to close, so we
+		 * don't try to cut the splice short for it; the backstop below
+		 * still bounds what we store meanwhile. */
+		if (!channel->independent_secrets_splice_logged) {
+			log_unusual(channel->log,
+				    "%s, but a splice is pending: closing once"
+				    " it locks, or unilaterally if the peer has"
+				    " us store another %"PRIu64" first",
+				    reached, slack);
+			channel->independent_secrets_splice_logged = true;
+		}
+	} else if (!channel->independent_secrets_close_tried) {
+		/* Once: if it can't start, the backstop below still
+		 * applies. */
+		channel->independent_secrets_close_tried = true;
+		if (channel_start_mutual_close(channel,
+					       over_total
+					       ? independent_secrets_total_close_reason
+					       : independent_secrets_close_reason)) {
+			/* The backstop counts from here, so a lowered limit
+			 * starts a mutual close rather than failing the
+			 * channel at the next update.  Saved, as is when the
+			 * close started, so a restart resets neither.  A
+			 * channel over the total keeps counting from where we
+			 * first came to close it. */
+			if (!over_total
+			    || channel->independent_secrets_close_at == 0) {
+				channel->independent_secrets_close_at = stored;
+				wallet_independent_secrets_close_at_set(ld->wallet,
+									channel->dbid,
+									stored);
+			}
+			channel->independent_secrets_close_started
+				= clock_time().ts.tv_sec;
+			wallet_independent_secrets_close_started_set(ld->wallet,
+								     channel->dbid,
+								     channel->independent_secrets_close_started);
+			if (over_total)
+				log_unusual(channel->log,
+					    "%s: closing the channel", reached);
+			else
+				log_unusual(channel->log,
+					    "Stored %"PRIu64" of the peer's"
+					    " per-commitment secrets,"
+					    " max-independent-secrets=%"PRIu64
+					    ": closing the channel",
+					    stored, max);
+			arm_independent_secrets_close_timer(channel,
+							    ld->dev_independent_secrets_close_timeout);
+			return;
+		}
+	}
+
+	if (!backstop)
+		return;
+
+	/* Without a close of ours under way (a lease, a pending splice, a
+	 * close someone else started, or one that couldn't start), the
+	 * backstop counts from where the channel first reached the limit,
+	 * saved likewise: so a limit lowered below what such a channel
+	 * stores doesn't fail it at its next update, and a restart doesn't
+	 * reset the slack.  A limit raised since counts from itself, except
+	 * for a channel over the total, which we close whatever it stores. */
+	if (channel->independent_secrets_close_at == 0) {
+		channel->independent_secrets_close_at = stored;
+		wallet_independent_secrets_close_at_set(ld->wallet,
+							channel->dbid, stored);
+	}
+	from = channel->independent_secrets_close_at;
+	if (!over_total && from < max)
+		from = max;
+	if (stored - from >= slack) {
+		log_unusual(channel->log,
+			    "Stored %"PRIu64" of the peer's per-commitment"
+			    " secrets, %s, and the channel still isn't"
+			    " closed: closing it unilaterally",
+			    stored,
+			    over_total ? tal_fmt(tmpctx, "%"PRIu64" since we"
+						 " started closing it",
+						 stored - from)
+			    : tal_fmt(tmpctx, "max-independent-secrets=%"PRIu64,
+				      max));
+		channel_fail_permanent(channel, REASON_LOCAL,
+				       "Stored too many per-commitment secrets");
+	}
+}
+
+void check_independent_secrets_cap(struct channel *channel)
+{
+	independent_secrets_cap(channel, true);
+}
+
+void start_independent_secrets_close(struct channel *channel)
+{
+	independent_secrets_cap(channel, false);
+}
+
 void peer_got_revoke(struct channel *channel, const u8 *msg)
 {
 	u64 revokenum;
@@ -2735,24 +3022,33 @@ void peer_got_revoke(struct channel *channel, const u8 *msg)
 		return;
 	}
 
-	if (revokenum != revocations_received(&channel->their_shachain.chain)) {
+	if (revokenum != channel_their_revocations(channel)) {
 		channel_internal_error(channel, "got_revoke: expected %"PRIu64
 				    " got %"PRIu64,
-				    revocations_received(&channel->their_shachain.chain), revokenum);
+				    channel_their_revocations(channel), revokenum);
 		return;
 	}
 
-	/* BOLT #2:
-	 *
-	 *   - if the `per_commitment_secret` was not generated by the protocol
-	 *     in [BOLT #3](03-transactions.md#per-commitment-secret-requirements):
-	 *     - MAY send a `warning` and close the connection, or send an
-	 *       `error` and fail the channel.
-	 */
-	if (!wallet_shachain_add_hash(ld->wallet,
-				      &channel->their_shachain,
-				      shachain_index(revokenum),
+	/* channeld checked that it is a valid secret key which generates the
+	 * point of the commitment it revokes. */
+	if (!channel_add_their_secret(channel, revokenum,
 				      &per_commitment_secret)) {
+		/* BOLT #2:
+		 *
+		 *   - if the `per_commitment_secret` was not generated by the protocol
+		 *     in [BOLT #3](03-transactions.md#per-commitment-secret-requirements):
+		 *     - MAY send a `warning` and close the connection, or send an
+		 *       `error` and fail the channel.
+		 */
+		/* lightning-blake2b/bolts#17, BOLT 2:
+		 *
+		 *   - if `option_independent_secrets` applies to the channel:
+		 *     - MUST NOT fail the channel or close the connection because the
+		 *       `per_commitment_secret` is not related to earlier secrets as
+		 *       described in [BOLT #3](03-transactions.md#per-commitment-secret-requirements).
+		 *
+		 * So with it, channel_add_their_secret() stores the secret
+		 * instead. */
 		channel_fail_permanent(channel,
 				       REASON_PROTOCOL,
 				       "Bad per_commitment_secret %s for %"PRIu64,
@@ -2792,8 +3088,15 @@ void peer_got_revoke(struct channel *channel, const u8 *msg)
 	tal_free(channel->blockheight_states);
 	channel->blockheight_states = tal_steal(channel, blockheight_states);
 
-	/* FIXME: Check per_commitment_secret -> per_commit_point */
 	update_per_commit_point(channel, &next_per_commitment_point);
+
+	/* If this reaches max-independent-secrets, start the close before we
+	 * reply: channeld, waiting for the reply, keeps the shutdown request
+	 * and handles it before anything else the peer sends, such as an
+	 * `stfu` to start a splice, which it then refuses.  The backstop,
+	 * which can free the channel, waits until the end. */
+	if (channel->their_secrets_in_db)
+		independent_secrets_cap(channel, false);
 
 	/* BOLT #2:
 	 *  - MUST respond with a `revoke_and_ack` message.
@@ -2843,6 +3146,10 @@ void peer_got_revoke(struct channel *channel, const u8 *msg)
 		payload->channel_id = channel->cid;
 		plugin_hook_call_commitment_revocation(ld, NULL, payload);
 	}
+
+	/* Last, since it can free the channel: see the header. */
+	if (channel->their_secrets_in_db)
+		check_independent_secrets_cap(channel);
 }
 
 
